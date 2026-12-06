@@ -1,0 +1,174 @@
+/*
+ * minirpc - 帧格式层
+ *
+ * 帧格式（12 字节固定帧头 + payload），小端：
+ *
+ *   偏移  长度  字段        说明
+ *   0     2    magic       0xA5 0x5A
+ *   2     1    version     协议版本，当前 1
+ *   3     1    type        帧类型，见 mrpc_msg_type
+ *   4     2    method_id   方法路由 ID，小端
+ *   6     2    req_id      请求响应配对 ID，小端
+ *   8     2    length      payload 字节数，小端
+ *   10    2    hdr_crc     CRC16，覆盖帧头字节 [0, 10)
+ *   12    N    payload
+ *
+ * 设计要点：
+ *  1. hdr_crc 必选，覆盖 magic..length。magic 单独做帧同步不够可靠：
+ *     payload 中天然可能出现 0xA5 0x5A，一旦误判为帧头，length 又是错的，
+ *     接收端会从错位处一路解析下去。magic + CRC 双重校验把误命中概率
+ *     从 1/65536 压到 1/2^32 量级。
+ *  2. method_id / req_id 放在帧头而非 payload：收到帧先看头就能路由和配对，
+ *     payload 可以延迟反序列化。
+ *  3. 固定 12 字节，无变长字段，无对齐填充。
+ *
+ * CRC16 参数：多项式 0x1021，初值 0xEF4A，不反射，无最终异或。
+ * （与 eRPC 的 Crc16 实现一致，便于与既有系统对照。）
+ */
+
+#ifndef MINIRPC_FRAME_H
+#define MINIRPC_FRAME_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define MRPC_MAGIC0 0xA5u
+#define MRPC_MAGIC1 0x5Au
+#define MRPC_VERSION 0x01u
+#define MRPC_FRAME_HEADER_SIZE 12u
+
+/*
+ * 单帧上限。payload 最大长度 = MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE。
+ * 默认 256 字节（含帧头），payload 上限 244 字节。
+ * 与 eRPC 的 ERPC_DEFAULT_BUFFER_SIZE=256（payload <= 250）对齐，
+ * 且 244 < 256，满足预研笔记里「protobuf 单包 < 256B」的档位要求。
+ * 需要更大时在编译期覆盖 -DMRPC_MAX_FRAME_SIZE=...。
+ */
+#ifndef MRPC_MAX_FRAME_SIZE
+#define MRPC_MAX_FRAME_SIZE 256u
+#endif
+
+/* CRC16 初值，与 eRPC Crc16 默认值一致 */
+#define MRPC_CRC16_INIT 0xEF4Au
+
+/* 帧类型 */
+typedef enum {
+    MRPC_MSG_REQUEST = 0,
+    MRPC_MSG_RESPONSE = 1,
+    MRPC_MSG_ONEWAY = 2,
+    MRPC_MSG_ERROR = 3,
+    MRPC_MSG_HANDSHAKE = 4 /* 启动握手：协商布局哈希与能力位 */
+} mrpc_msg_type;
+
+/*
+ * type 字节的 bit7 用作编码标志，区分 payload 是 WIRE 线格式还是 LAYOUT 内存镜像。
+ * 借用 type 的空闲位，帧头保持 12 字节不变。
+ */
+#define MRPC_FRAME_FLAG_LAYOUT 0x80u
+#define MRPC_FRAME_TYPE_MASK 0x7Fu
+
+/* 帧头字段的字节偏移 */
+#define MRPC_OFF_MAGIC 0u
+#define MRPC_OFF_VERSION 2u
+#define MRPC_OFF_TYPE 3u
+#define MRPC_OFF_METHOD_ID 4u
+#define MRPC_OFF_REQ_ID 6u
+#define MRPC_OFF_LENGTH 8u
+#define MRPC_OFF_HDR_CRC 10u
+
+/* 帧解析结果 */
+typedef enum {
+    MRPC_PARSE_OK = 0,          /* 完整帧已取出 */
+    MRPC_PARSE_NEED_MORE = 1,  /* 数据不足，等待更多字节 */
+    MRPC_PARSE_BAD = 2,         /* 帧头损坏且无法重同步，调用方应丢弃全部缓冲 */
+    MRPC_PARSE_CORRUPT = 3      /* 帧头合法但 payload CRC 不符，已跳过该帧 */
+} mrpc_parse_result;
+
+/* CRC16：data 长度 length 字节，返回 16 位校验值 */
+uint16_t mrpc_crc16(const uint8_t *data, size_t length);
+
+/*
+ * 帧解析器状态机。
+ *
+ * 用法：反复调用 mrpc_frame_parse()，喂入从链路收到的字节。
+ * 解析器内部维护缓冲区，调用方只需把新字节追加进去。
+ *
+ * 粘包：一帧内多出后续字节会被留在缓冲区，下次调用继续取出。
+ * 半包：数据不足返回 MRPC_PARSE_NEED_MORE，已收字节被保留。
+ * 丢字节：内部扫帧头重同步，见 mrpc_frame_feed() 的说明。
+ *
+ * 缓冲布局：
+ *   buf[0 .. len) 是全部待处理字节。
+ *   每次成功取出一帧后，该帧被移到 buf 头部（调用方读 buf 即可），
+ *   后续未处理的字节紧随其后；pos 指向它们的起点。
+ *   因此调用方解析当前帧用 buf（帧头在 buf[0]），不要用 buf + pos。
+ */
+typedef struct {
+    uint8_t buf[MRPC_MAX_FRAME_SIZE];
+    size_t len; /* 缓冲区中有效字节数 */
+    size_t pos; /* 下一帧的起始偏移（buf 内） */
+} mrpc_frame_parser;
+
+/* 初始化解析器 */
+void mrpc_frame_parser_init(mrpc_frame_parser *p);
+
+/*
+ * 向解析器喂入一段字节，然后尝试取帧。
+ *
+ * 返回值：
+ *   MRPC_PARSE_OK         → out 指向一帧，*out_len 为帧总长度（12 + payload）
+ *   MRPC_PARSE_NEED_MORE  → 数据还不够
+ *   MRPC_PARSE_BAD        → 缓冲已无法重同步，内部已清空，调用方应重置链路
+ *   MRPC_PARSE_CORRUPT    → 跳过了一帧损坏数据，调用方可继续调用取下一帧
+ *
+ * 重同步算法：
+ *   逐字节滑动寻找 magic，且 magic..length 的 CRC16 必须匹配。
+ *   都不匹配则向后滑一字节继续找。找到一个合法帧头但 payload CRC 不符时，
+ *   丢弃整个帧（视为损坏帧），继续从下一个位置找。
+ *   buffer 尾部保留 MRPC_FRAME_HEADER_SIZE-1 字节（可能是一半帧头），
+ *   其余丢弃。
+ */
+mrpc_parse_result mrpc_frame_feed(mrpc_frame_parser *p, const uint8_t *data, size_t len);
+
+/*
+ * 组帧：把 method_id / req_id / type / payload 打成一条完整帧。
+ *
+ * out 必须至少能容纳 MRPC_FRAME_HEADER_SIZE + payload_len 字节。
+ * 返回写入的字节数。
+ */
+size_t mrpc_frame_build(uint8_t *out, size_t out_cap, uint16_t method_id, uint16_t req_id,
+                        mrpc_msg_type type, const uint8_t *payload, uint16_t payload_len);
+
+/*
+ * 组帧（带编码标志）：flags 里的 MRPC_FRAME_FLAG_LAYOUT 写入 type 字节 bit7。
+ * 用于区分 WIRE 线格式与 LAYOUT 内存镜像两种 payload。
+ */
+size_t mrpc_frame_build_ex(uint8_t *out, size_t out_cap, uint16_t method_id, uint16_t req_id,
+                           mrpc_msg_type type, uint8_t flags, const uint8_t *payload,
+                           uint16_t payload_len);
+
+/*
+ * 解析帧头（不做 payload 校验）。返回 false 表示帧头不合法。
+ * 调用方须确保帧头完整（>= MRPC_FRAME_HEADER_SIZE 字节）。
+ */
+int mrpc_frame_parse_header(const uint8_t *frame, mrpc_msg_type *type, uint16_t *method_id,
+                            uint16_t *req_id, uint16_t *payload_len);
+
+/*
+ * 解析帧头并取回编码标志。flags 可为 NULL。
+ */
+int mrpc_frame_parse_header_ex(const uint8_t *frame, mrpc_msg_type *type, uint16_t *method_id,
+                               uint16_t *req_id, uint16_t *payload_len, uint8_t *flags);
+
+/* 取 payload 指针（帧头之后） */
+const uint8_t *mrpc_frame_payload(const uint8_t *frame);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* MINIRPC_FRAME_H */

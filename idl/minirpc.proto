@@ -1,0 +1,105 @@
+syntax = "proto3";
+
+package minirpc;
+
+import "google/protobuf/descriptor.proto";
+
+// 注意：本文件刻意不 import "nanopb.proto"。
+// nanopb 的 max_size / max_count 约束改由同目录的 minirpc.options 承载，
+// 这样 Python 侧生成的 minirpc_pb2.py 不再依赖 nanopb 的 Python 绑定，
+// 上位机只需装标准 protobuf 运行时即可。
+
+// ---------------------------------------------------------------- 自定义方法选项
+//
+// 这两个字段承载 nanopb 完全不提供、但本项目必须自研的信息：
+//   1. method_id —— 必须显式分配，不能依赖 service 内的声明顺序，
+//      否则中间插入一个方法会让全部 method_id 整体重排，
+//      固件与上位机工具直接对不上。
+//   2. mrpc_remote —— 该方法的实现归属在哪个端点。
+//      这是本项目的拓扑约束（从核不能直接与上位机对话，主核须转发），
+//      不是 protobuf 的概念。
+//
+// 选项号选在 50001/50002，避开 protobuf 官方与常见第三方占用区间。
+extend google.protobuf.MethodOptions {
+  // 显式方法号。0 表示未分配（生成器会报错，不允许隐式按顺序编号）。
+  uint32 mrpc_method_id = 50001;
+
+  // true  = 该方法在远端端点实现，本端只做 stub（发起调用 / 转发）。
+  // false = 该方法在本端实现（默认）。
+  bool mrpc_remote = 50002;
+}
+
+// ---------------------------------------------------------------- 控制面
+
+// 空请求。用自有的 Void 而不是 google.protobuf.Empty，
+// 避免额外依赖 well-known types 的生成规则。
+message Void {
+}
+
+message SetLedReq {
+  bool on = 1;
+  uint32 brightness = 2;
+}
+
+message IntResult {
+  int32 code = 1;
+}
+
+message FloatValue {
+  float value = 1;
+}
+
+message DeviceInfo {
+  uint32 model = 1;
+  string name = 2;  // max_size:32 见 minirpc.options
+  float temp = 3;
+}
+
+message ScanResult {
+  uint32 count = 1;
+  uint32 ssid_hash = 2;
+}
+
+// ---------------------------------------------------------------- 数据面
+
+// 高频状态回传：定长数组，避免无界字段
+message StatusFrame {
+  uint32 seq = 1;
+  repeated float joint = 2;  // max_count:8 见 minirpc.options
+  uint32 flags = 3;
+}
+
+// ---------------------------------------------------------------- 服务
+//
+// service 块 nanopb 完全忽略（它只处理 message），以下内容由本项目
+// 自研的 tools/gen.py 读取 descriptor 生成方法表与 stub。
+//
+// method_id 显式分配在自定义 option 里 —— 严禁依赖声明顺序。
+
+service Device {
+  rpc getInfo (Void) returns (DeviceInfo) {
+    option (minirpc.mrpc_method_id) = 1;
+  }
+  rpc setLed (SetLedReq) returns (IntResult) {
+    option (minirpc.mrpc_method_id) = 2;
+    option (minirpc.mrpc_remote) = true;
+  }
+  rpc scanStart (Void) returns (IntResult) {
+    option (minirpc.mrpc_method_id) = 3;
+  }
+  rpc scanGet (IntResult) returns (ScanResult) {
+    option (minirpc.mrpc_method_id) = 4;
+  }
+}
+
+service Motor {
+  rpc setSpeed (FloatValue) returns (IntResult) {
+    option (minirpc.mrpc_method_id) = 5;
+  }
+  rpc getSpeed (Void) returns (FloatValue) {
+    option (minirpc.mrpc_method_id) = 6;
+  }
+  rpc calibrate (Void) returns (IntResult) {
+    option (minirpc.mrpc_method_id) = 7;
+  }
+}

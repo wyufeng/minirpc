@@ -1,0 +1,31 @@
+# ---- 构建产物 ----
+build/
+*.o
+*.a
+*.so
+*.elf
+*.bin
+*.exe
+
+# ---- 工具链与生成环境 ----
+tools/.venv-gen/
+tools/protoc/
+*.egg-info/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# ---- 编辑器 / 系统 ----
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# ---- 第三方源码包（运行时已 vendored 在 third_party/nanopb）----
+third_party/nanopb-0.4.9.3/

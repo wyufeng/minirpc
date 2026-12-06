@@ -1,0 +1,642 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+minirpc 代码生成器（descriptor 驱动）
+
+数据流
+------------------------------------------------------------------
+    idl/minirpc.proto
+        │
+        ├─ protoc --descriptor_set_out ─▶ build/minirpc.desc ──┐
+        │                                                       │
+        ├─ protoc --nanopb_out ─▶ build/gen/minirpc.pb.{h,c}    │  本脚本
+        │        （nanopb 静态分配约束来自 idl/minirpc.options）  │
+        │                                                       ▼
+        └─ protoc --python_out ─▶ python/minirpc/minirpc_pb2.py
+                                                    gen/mrpc_service.{h,c}
+                                                    python/minirpc/mrpc_types.py
+
+本脚本**不再解析任何自研 IDL**。唯一的事实来源是 protoc 产出的
+FileDescriptorSet，方法号与实现归属从自定义 option 里读：
+
+    option (minirpc.mrpc_method_id) = 3;   → 显式方法号
+    option (minirpc.mrpc_remote) = true;   → 该方法在远端实现
+
+nanopb 的 max_size / max_count 约束放在 idl/minirpc.options 里
+（而不是 .proto 内联注解），好处是 .proto 不必 import "nanopb.proto"，
+Python 侧生成的 minirpc_pb2.py 因此零 nanopb 依赖。
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import importlib.util
+import os
+import sys
+from typing import Dict, List, Optional, Tuple
+
+from google.protobuf import descriptor_pb2
+
+# ---------------------------------------------------------------- 路径约定
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+PROTO_DIR = os.path.join(ROOT, "idl")
+PROTO_FILE = "minirpc.proto"
+OPTIONS_FILE = "minirpc.options"
+
+DESC_PATH = os.path.join(ROOT, "build", "minirpc.desc")
+NANOPB_HEADER = "minirpc.pb.h"  # nanopb 产物，构建时以 -I build/gen 加入搜索路径
+
+GEN_DIR = os.path.join(ROOT, "gen")
+PY_PKG_DIR = os.path.join(ROOT, "python", "minirpc")
+PB2_PATH = os.path.join(PY_PKG_DIR, "minirpc_pb2.py")
+
+# ---------------------------------------------------------------- 类型映射
+
+SCALAR_TYPES = {
+    descriptor_pb2.FieldDescriptorProto.TYPE_DOUBLE: "double",
+    descriptor_pb2.FieldDescriptorProto.TYPE_FLOAT: "float",
+    descriptor_pb2.FieldDescriptorProto.TYPE_INT64: "int64",
+    descriptor_pb2.FieldDescriptorProto.TYPE_UINT64: "uint64",
+    descriptor_pb2.FieldDescriptorProto.TYPE_INT32: "int32",
+    descriptor_pb2.FieldDescriptorProto.TYPE_FIXED64: "fixed64",
+    descriptor_pb2.FieldDescriptorProto.TYPE_FIXED32: "fixed32",
+    descriptor_pb2.FieldDescriptorProto.TYPE_BOOL: "bool",
+    descriptor_pb2.FieldDescriptorProto.TYPE_STRING: "string",
+    descriptor_pb2.FieldDescriptorProto.TYPE_BYTES: "bytes",
+    descriptor_pb2.FieldDescriptorProto.TYPE_UINT32: "uint32",
+    descriptor_pb2.FieldDescriptorProto.TYPE_SFIXED32: "sfixed32",
+    descriptor_pb2.FieldDescriptorProto.TYPE_SFIXED64: "sfixed64",
+    descriptor_pb2.FieldDescriptorProto.TYPE_SINT32: "sint32",
+    descriptor_pb2.FieldDescriptorProto.TYPE_SINT64: "sint64",
+}
+
+LABEL_REPEATED = descriptor_pb2.FieldDescriptorProto.LABEL_REPEATED
+
+
+def type_token(fd: descriptor_pb2.FieldDescriptorProto) -> str:
+    """字段类型的最短稳定标识，用于布局哈希。"""
+    if fd.type in (descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE,
+                   descriptor_pb2.FieldDescriptorProto.TYPE_ENUM):
+        # 消息/枚举类型用其全名标识（与具体定义联动）
+        return fd.type_name.lstrip(".")
+    return SCALAR_TYPES.get(fd.type, "unknown")
+
+
+def label_token(fd: descriptor_pb2.FieldDescriptorProto) -> str:
+    if fd.label == LABEL_REPEATED:
+        return "rep"
+    if fd.label == descriptor_pb2.FieldDescriptorProto.LABEL_REQUIRED:
+        return "req"
+    return "opt"
+
+
+# ---------------------------------------------------------------- 数据模型
+
+
+class Field:
+    def __init__(self, fd: descriptor_pb2.FieldDescriptorProto):
+        self.name = fd.name
+        self.number = fd.number
+        self.type = type_token(fd)
+        self.label = label_token(fd)
+        self.repeated = fd.label == LABEL_REPEATED
+        self.is_string = fd.type in (descriptor_pb2.FieldDescriptorProto.TYPE_STRING,
+                                     descriptor_pb2.FieldDescriptorProto.TYPE_BYTES)
+        self.is_message = fd.type == descriptor_pb2.FieldDescriptorProto.TYPE_MESSAGE
+        self.type_name = fd.type_name.lstrip(".")
+        # 由 .options 填入：max_size（字符串/字节）与 max_count（数组）
+        self.max_size: Optional[int] = None
+        self.max_count: Optional[int] = None
+
+
+class Message:
+    def __init__(self, md: descriptor_pb2.DescriptorProto, package: str):
+        self.name = md.name
+        self.full_name = f"{package}.{md.name}" if package else md.name
+        # nanopb 的 C 类型名：包名 + '_' + 消息名（顶层消息）
+        self.ctype = f"{package}_{md.name}" if package else md.name
+        self.fields: List[Field] = [Field(fd) for fd in md.field]
+
+    @property
+    def is_empty(self) -> bool:
+        return len(self.fields) == 0
+
+
+class Method:
+    def __init__(self, svc_name: str, md: descriptor_pb2.MethodDescriptorProto,
+                 mid: int, remote: bool):
+        self.service = svc_name
+        self.name = md.name
+        self.method_id = mid
+        self.remote = remote
+        self.req_type = md.input_type.lstrip(".")  # 全名
+        self.ret_type = md.output_type.lstrip(".")
+
+
+# ---------------------------------------------------------------- .options 解析
+
+
+def parse_options_file(path: str) -> List[Tuple[str, Dict[str, int]]]:
+    """
+    解析 nanopb 的 .options 文件。
+
+    格式（与 nanopb generator 一致）：
+        <message>.<field>  max_size:32
+        <message>.<field>  max_count:8
+
+    支持 Python fnmatch 通配。返回 [(namemask, {选项名: 值}), ...]
+    """
+    results: List[Tuple[str, Dict[str, int]]] = []
+    if not os.path.isfile(path):
+        return results
+    with open(path, "r", encoding="utf-8") as f:
+        for lineno, raw in enumerate(f, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split(None, 1)
+            if len(parts) != 2:
+                raise SystemExit(f"{path}:{lineno}: 选项行需要空格分隔字段名与选项: {raw!r}")
+            namemask, opts_text = parts[0], parts[1]
+            opts: Dict[str, int] = {}
+            for item in opts_text.split():
+                if ":" not in item:
+                    raise SystemExit(f"{path}:{lineno}: 选项格式应为 名:值，实际 {item!r}")
+                key, value = item.split(":", 1)
+                opts[key] = int(value)
+            results.append((namemask, opts))
+    return results
+
+
+def apply_options(messages: Dict[str, Message],
+                  options: List[Tuple[str, Dict[str, int]]]) -> None:
+    """把 .options 里的 max_size / max_count 落到对应字段上。"""
+    for msg in messages.values():
+        for fld in msg.fields:
+            key = f"{msg.full_name}.{fld.name}"
+            for namemask, opts in options:
+                if not fnmatch.fnmatchcase(key, namemask):
+                    continue
+                if "max_size" in opts:
+                    fld.max_size = opts["max_size"]
+                if "max_count" in opts:
+                    fld.max_count = opts["max_count"]
+
+
+# ---------------------------------------------------------------- descriptor 读取
+
+
+def load_pb2_module(path: str):
+    """按文件路径动态载入生成的 minirpc_pb2（用于拿到自定义 option 的扩展定义）。"""
+    if not os.path.isfile(path):
+        raise SystemExit(f"找不到 {path}，请先运行 protoc 生成 Python 绑定")
+    spec = importlib.util.spec_from_file_location("minirpc_pb2", path)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"无法载入 {path}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["minirpc_pb2"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+class Model:
+    def __init__(self, desc_path: str, options_path: str, pb2_path: str):
+        pb2 = load_pb2_module(pb2_path)
+        self.ext_method_id = pb2.mrpc_method_id
+        self.ext_remote = pb2.mrpc_remote
+
+        fds = descriptor_pb2.FileDescriptorSet()
+        with open(desc_path, "rb") as f:
+            fds.ParseFromString(f.read())
+
+        target = None
+        for f in fds.file:
+            if f.name.endswith(PROTO_FILE) or f.name == PROTO_FILE:
+                target = f
+                break
+        if target is None:
+            raise SystemExit(f"descriptor 里找不到 {PROTO_FILE}")
+
+        self.package = target.package
+        self.messages: Dict[str, Message] = {}
+        for md in target.message_type:
+            msg = Message(md, self.package)
+            self.messages[msg.full_name] = msg
+
+        apply_options(self.messages, parse_options_file(options_path))
+
+        self.methods: List[Method] = []
+        seen_ids: Dict[int, str] = {}
+        for svc in target.service:
+            for md in svc.method:
+                opts = md.options
+                if not opts.HasExtension(self.ext_method_id):
+                    raise SystemExit(
+                        f"{svc.name}.{md.name} 缺少 (minirpc.mrpc_method_id) 选项；"
+                        "方法号必须显式分配，不允许按声明顺序隐式编号")
+                mid = opts.Extensions[self.ext_method_id]
+                remote = bool(opts.Extensions[self.ext_remote]) if opts.HasExtension(self.ext_remote) else False
+                if mid == 0:
+                    raise SystemExit(f"{svc.name}.{md.name} 的 method_id 为 0（0 表示未分配）")
+                if mid in seen_ids:
+                    raise SystemExit(
+                        f"方法号冲突：{seen_ids[mid]} 与 {svc.name}.{md.name} 都用了 {mid}")
+                seen_ids[mid] = f"{svc.name}.{md.name}"
+                self.methods.append(Method(svc.name, md, mid, remote))
+
+        if not self.methods:
+            raise SystemExit("descriptor 里没有任何方法")
+
+    def msg(self, full_name: str) -> Message:
+        if full_name not in self.messages:
+            raise SystemExit(f"找不到消息 {full_name}")
+        return self.messages[full_name]
+
+
+# ---------------------------------------------------------------- 布局能力与哈希
+
+
+def layout_capable(msg: Message, seen: Optional[set] = None) -> bool:
+    """
+    该消息能否按内存镜像直投（LAYOUT）。
+
+    判据：所有字段都必须有界。
+      - string / bytes 必须有 max_size（否则 nanopb 生成 pb_callback_t，含指针，直投即崩）
+      - repeated 必须有 max_count
+      - 嵌套消息按值内嵌，递归判定
+    """
+    seen = seen or set()
+    if msg.full_name in seen:
+        return True  # 循环引用交给 nanopb 处理，这里不重复展开
+    seen.add(msg.full_name)
+
+    for fld in msg.fields:
+        if fld.is_string and (fld.max_size is None or fld.max_size <= 0):
+            return False
+        if fld.repeated and (fld.max_count is None or fld.max_count <= 0):
+            return False
+        if fld.is_message and fld.label != "rep":
+            nested = _MSGS.get(fld.type_name)
+            if nested is None:
+                return False
+            if not layout_capable(nested, seen):
+                return False
+    return True
+
+
+# 全局消息表，供 layout_capable 递归查找（由 main 填充）
+_MSGS: Dict[str, Message] = {}
+
+
+def fnv1a(tokens: List[str]) -> int:
+    """
+    覆盖全部消息布局的 32 位哈希（FNV-1a）。
+
+    哈希输入是「消息的类型与字段结构」，不是编译后的内存字节——
+    padding 与编译器实现细节在不同架构间不可比，
+    而字段的类型/宽度/顺序/静态上限是跨架构可比的。
+
+    两侧生成器对同一份 .proto + .options 必然算出同一个值；
+    固件版本不一致导致消息结构变化时，哈希改变，启动握手会发现并降级为 WIRE。
+    """
+    h = 0x811C9DC5
+    for token in tokens:
+        for ch in token.encode("utf-8"):
+            h ^= ch
+            h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+
+def layout_tokens(model: Model) -> List[str]:
+    """全部消息的规范化布局描述，按 descriptor 顺序排列。"""
+    tokens: List[str] = []
+    for msg in model.messages.values():
+        tokens.append(f"M:{msg.full_name}:{len(msg.fields)}")
+        for fld in msg.fields:
+            bound = "-"
+            if fld.max_size is not None:
+                bound += f"s{fld.max_size}"
+            if fld.max_count is not None:
+                bound += f"c{fld.max_count}"
+            tokens.append(f"F:{msg.full_name}.{fld.name}:{fld.type}:{fld.label}:{bound}")
+    return tokens
+
+
+# ---------------------------------------------------------------- C 代码生成
+
+
+def c_type_of(model: Model, full_name: str) -> str:
+    return model.msg(full_name).ctype
+
+
+def gen_service_h(model: Model) -> str:
+    L: List[str] = []
+    L.append("/* 本文件由 tools/gen.py 自动生成，请勿手工修改 */")
+    L.append("/* 数据源：idl/minirpc.proto + idl/minirpc.options */")
+    L.append("#ifndef MRPC_SERVICE_H")
+    L.append("#define MRPC_SERVICE_H")
+    L.append("")
+    L.append('#include "minirpc.h"')
+    L.append(f'#include "{NANOPB_HEADER}"')
+    L.append("")
+    L.append("#ifdef __cplusplus")
+    L.append('extern "C" {')
+    L.append("#endif")
+    L.append("")
+    L.append("/* 方法 ID：来自 .proto 的 (minirpc.mrpc_method_id) 选项。")
+    L.append("   显式分配，插入新方法不会导致既有方法号重排。 */")
+    for m in model.methods:
+        L.append(f"#define MRPC_MID_{m.service}_{m.name} {m.method_id}u")
+    L.append("")
+    L.append("/* ------------------------------------------------------------ 实现原型")
+    L.append(" *")
+    L.append(" * 用户在业务代码中实现这些函数：")
+    L.append(" *   - 请求消息无字段 → 不带 args 参数")
+    L.append(" *   - 响应消息无字段 → 不带 result 参数")
+    L.append(" * 返回 MRPC_OK 表示成功，其余值作为错误码回给调用方。")
+    L.append(" */")
+    for m in model.methods:
+        req = model.msg(m.req_type)
+        ret = model.msg(m.ret_type)
+        params = []
+        if not req.is_empty:
+            params.append(f"const {req.ctype} *args")
+        if not ret.is_empty:
+            params.append(f"{ret.ctype} *result")
+        L.append(f"int mrpc_impl_{m.service}_{m.name}({', '.join(params)});")
+    L.append("")
+    L.append("/* 覆盖全部消息布局的哈希（编译期常量）：")
+    L.append("   两侧生成器对同一份 .proto/.options 算出同一值；不一致说明消息结构变了，")
+    L.append("   启动握手会发现并降级为 WIRE。 */")
+    L.append(f"#define MRPC_LAYOUT_HASH 0x{layout_hash(model):08X}u")
+    L.append("")
+    L.append("extern const mrpc_method_entry mrpc_methods[];")
+    L.append("extern const uint16_t mrpc_method_count;")
+    L.append("")
+    L.append("/* 按 method_id 查找方法；找不到返回 NULL */")
+    L.append("const mrpc_method_entry *mrpc_method_find(uint16_t method_id);")
+    L.append("")
+    L.append("#ifdef __cplusplus")
+    L.append("}")
+    L.append("#endif")
+    L.append("")
+    L.append("#endif /* MRPC_SERVICE_H */")
+    return "\n".join(L) + "\n"
+
+
+def gen_service_c(model: Model) -> str:
+    L: List[str] = []
+    L.append("/* 本文件由 tools/gen.py 自动生成，请勿手工修改 */")
+    L.append('#include "mrpc_service.h"')
+    L.append("")
+    L.append("#include <pb_decode.h>")
+    L.append("#include <pb_encode.h>")
+    L.append("")
+    L.append("#include <string.h>")
+    L.append("")
+    L.append("/* ------------------------------------------------------------ nanopb 编解码")
+    L.append(" *")
+    L.append(" * 每个方法两个薄包装：请求侧 decode，响应侧 encode。")
+    L.append(" * pb_decode 会把未出现的字段置为默认值，")
+    L.append(" * 但 char 数组的尾部残留不会清零，所以先 memset 整个目标结构体，")
+    L.append(" * 保证解码结果与发送端逐字节可比。")
+    L.append(" */")
+    L.append("")
+
+    for m in model.methods:
+        req = model.msg(m.req_type)
+        ret = model.msg(m.ret_type)
+
+        if not req.is_empty:
+            L.append(f"static int mrpc_decode_{m.service}_{m.name}(const uint8_t *buf, uint16_t len,")
+            L.append(f"                                         void *args)")
+            L.append("{")
+            L.append(f"    memset(args, 0, sizeof({req.ctype}));")
+            L.append(f"    pb_istream_t s = pb_istream_from_buffer(buf, (size_t)len);")
+            L.append(f"    if (!pb_decode(&s, &{req.ctype}_msg, ({req.ctype} *)args)) {{")
+            L.append("        return -1;")
+            L.append("    }")
+            L.append("    return 0;")
+            L.append("}")
+            L.append("")
+
+        if not ret.is_empty:
+            L.append(f"static int mrpc_encode_{m.service}_{m.name}(const void *result, uint8_t *buf,")
+            L.append("                                         uint16_t cap, uint16_t *out_len)")
+            L.append("{")
+            L.append(f"    pb_ostream_t s = pb_ostream_from_buffer(buf, (size_t)cap);")
+            L.append(f"    if (!pb_encode(&s, &{ret.ctype}_msg, (const {ret.ctype} *)result)) {{")
+            L.append("        return -1;")
+            L.append("    }")
+            L.append("    *out_len = (uint16_t)s.bytes_written;")
+            L.append("    return 0;")
+            L.append("}")
+            L.append("")
+
+    L.append("/* ------------------------------------------------------------ 调用适配")
+    L.append(" *")
+    L.append(" * 框架的方法表用无类型的函数指针（const void* / void*），")
+    L.append(" * 这里为每个方法生成一个薄适配层，负责把void*转回具体消息类型。")
+    L.append(" */")
+    L.append("")
+    for m in model.methods:
+        req = model.msg(m.req_type)
+        ret = model.msg(m.ret_type)
+        L.append(f"static int mrpc_call_{m.service}_{m.name}(const void *args, void *result)")
+        L.append("{")
+        if req.is_empty:
+            L.append("    (void)args;")
+            args_expr = "NULL"
+        else:
+            args_expr = f"(const {req.ctype} *)args"
+        if ret.is_empty:
+            L.append("    (void)result;")
+            ret_expr = "NULL"
+        else:
+            ret_expr = f"({ret.ctype} *)result"
+        params = []
+        if not req.is_empty:
+            params.append(args_expr)
+        if not ret.is_empty:
+            params.append(ret_expr)
+        L.append(f"    return mrpc_impl_{m.service}_{m.name}({', '.join(params)});")
+        L.append("}")
+        L.append("")
+
+    L.append("/* ------------------------------------------------------------ 方法表 */")
+    L.append("const mrpc_method_entry mrpc_methods[] = {")
+    for m in model.methods:
+        req = model.msg(m.req_type)
+        ret = model.msg(m.ret_type)
+        capable = 1 if (layout_capable(req) and layout_capable(ret)) else 0
+
+        args_size = "0u" if req.is_empty else f"(uint16_t)sizeof({req.ctype})"
+        ret_size = "0u" if ret.is_empty else f"(uint16_t)sizeof({ret.ctype})"
+        layout_args = "0u" if req.is_empty else f"(uint16_t)sizeof({req.ctype})"
+        layout_ret = "0u" if ret.is_empty else f"(uint16_t)sizeof({ret.ctype})"
+
+        dec = "NULL" if req.is_empty else f"mrpc_decode_{m.service}_{m.name}"
+        enc = "NULL" if ret.is_empty else f"mrpc_encode_{m.service}_{m.name}"
+
+        L.append("    {")
+        L.append(f"        MRPC_MID_{m.service}_{m.name}, \"{m.service}\", \"{m.name}\",")
+        L.append(f"        {args_size}, {ret_size}, {1 if m.remote else 0}u, {capable}u,")
+        L.append(f"        {dec}, {enc},")
+        L.append(f"        {layout_args}, {layout_ret},")
+        L.append(f"        mrpc_call_{m.service}_{m.name}")
+        L.append("    },")
+    L.append("};")
+    L.append("")
+    L.append("const uint16_t mrpc_method_count = (uint16_t)(sizeof(mrpc_methods) / sizeof(mrpc_methods[0]));")
+    L.append("")
+    L.append("const mrpc_method_entry *mrpc_method_find(uint16_t method_id)")
+    L.append("{")
+    L.append("    for (uint16_t i = 0; i < mrpc_method_count; ++i) {")
+    L.append("        if (mrpc_methods[i].method_id == method_id) {")
+    L.append("            return &mrpc_methods[i];")
+    L.append("        }")
+    L.append("    }")
+    L.append("    return NULL;")
+    L.append("}")
+    return "\n".join(L) + "\n"
+
+
+def layout_hash(model: Model) -> int:
+    return fnv1a(layout_tokens(model))
+
+
+# ---------------------------------------------------------------- Python 代码生成
+
+
+def gen_py_types(model: Model) -> str:
+    L: List[str] = []
+    L.append('"""')
+    L.append("minirpc 生成的类型与打包函数（Python 侧）")
+    L.append("")
+    L.append("本文件由 tools/gen.py 自动生成，请勿手工修改。")
+    L.append("与 C 侧 gen/mrpc_service.h 使用同一份 idl/minirpc.proto，")
+    L.append("线格式为 protobuf（nanopb WIRE），两端逐字节一致。")
+    L.append('"""')
+    L.append("")
+    L.append("from __future__ import annotations")
+    L.append("")
+    L.append("from typing import Any, Dict")
+    L.append("")
+    L.append("from . import minirpc_pb2 as pb")
+    L.append("")
+    L.append("")
+
+    def msg_class(full_name: str) -> str:
+        return model.msg(full_name).name
+
+    for m in model.methods:
+        req = model.msg(m.req_type)
+        ret = model.msg(m.ret_type)
+
+        L.append(f"def pack_args_{m.service}_{m.name}(**kwargs: Any) -> bytes:")
+        L.append(f'    """{m.service}.{m.name} 参数 → protobuf 线格式字节。"""')
+        if req.is_empty:
+            L.append("    if kwargs:")
+            L.append('        raise TypeError(f"' + m.service + "." + m.name +
+                     ' 不接受参数: {list(kwargs)}")')
+            L.append("    return b\"\"")
+        else:
+            L.append(f"    msg = pb.{msg_class(m.req_type)}(**kwargs)")
+            L.append("    return msg.SerializeToString()")
+        L.append("")
+        L.append("")
+
+        L.append(f"def unpack_args_{m.service}_{m.name}(data: bytes) -> Dict[str, Any]:")
+        L.append(f'    """protobuf 线格式字节 → {m.service}.{m.name} 参数字典。"""')
+        if req.is_empty:
+            L.append("    return {}")
+        else:
+            L.append(f"    msg = pb.{msg_class(m.req_type)}()")
+            L.append("    msg.ParseFromString(data)")
+            L.append("    return {")
+            for fld in req.fields:
+                L.append(f'        "{fld.name}": msg.{fld.name},')
+            L.append("    }")
+        L.append("")
+        L.append("")
+
+        L.append(f"def unpack_ret_{m.service}_{m.name}(data: bytes) -> Any:")
+        L.append(f'    """protobuf 线格式字节 → {m.service}.{m.name} 返回值。"""')
+        if ret.is_empty:
+            L.append("    return None")
+        else:
+            L.append(f"    msg = pb.{msg_class(m.ret_type)}()")
+            L.append("    msg.ParseFromString(data)")
+            L.append("    return msg")
+        L.append("")
+        L.append("")
+
+    L.append("# 方法 ID → 服务/方法/请求类型/响应类型/是否远端实现")
+    L.append("METHODS: Dict[int, Dict[str, Any]] = {")
+    for m in model.methods:
+        L.append(f"    {m.method_id}: {{")
+        L.append(f'        "service": "{m.service}",')
+        L.append(f'        "name": "{m.name}",')
+        L.append(f'        "args": "{m.req_type}",')
+        L.append(f'        "ret": "{m.ret_type}",')
+        L.append(f'        "remote": {m.remote},')
+        L.append("    },")
+    L.append("}")
+    L.append("")
+    L.append("# \"服务.方法\" → 方法 ID")
+    L.append("METHOD_IDS: Dict[str, int] = {")
+    for m in model.methods:
+        L.append(f'    "{m.service}.{m.name}": {m.method_id},')
+    L.append("}")
+    L.append("")
+    L.append("# 布局哈希（与 C 侧 MRPC_LAYOUT_HASH 同源，用于上位机自检）")
+    L.append(f"LAYOUT_HASH = 0x{layout_hash(model):08X}")
+    return "\n".join(L) + "\n"
+
+
+# ---------------------------------------------------------------- 主流程
+
+
+def write_if_changed(path: str, content: str) -> bool:
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            if f.read() == content:
+                return False
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(content)
+    return True
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="minirpc 代码生成器（descriptor 驱动）")
+    ap.add_argument("--desc", default=DESC_PATH, help="protoc 导出的 FileDescriptorSet")
+    ap.add_argument("--options", default=os.path.join(PROTO_DIR, OPTIONS_FILE),
+                    help="nanopb 静态分配约束文件")
+    ap.add_argument("--pb2", default=PB2_PATH, help="protoc 生成的 Python 绑定")
+    args = ap.parse_args(argv)
+
+    model = Model(args.desc, args.options, args.pb2)
+    global _MSGS
+    _MSGS = model.messages
+
+    outputs = [
+        (os.path.join(GEN_DIR, "mrpc_service.h"), gen_service_h(model)),
+        (os.path.join(GEN_DIR, "mrpc_service.c"), gen_service_c(model)),
+        (os.path.join(PY_PKG_DIR, "mrpc_types.py"), gen_py_types(model)),
+    ]
+    for path, content in outputs:
+        changed = write_if_changed(path, content)
+        rel = os.path.relpath(path, ROOT)
+        print(f"[gen] {'写入' if changed else '未变'} {rel}")
+
+    print(f"[gen] 方法数 {len(model.methods)}，消息数 {len(model.messages)}，"
+          f"布局哈希 0x{layout_hash(model):08X}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

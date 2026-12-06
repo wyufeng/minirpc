@@ -1,0 +1,11 @@
+# nanopb 静态分配约束
+#
+# 放在独立 .options 文件（而非 .proto 内联 (nanopb).max_size 注解），
+# 目的是让 minirpc.proto 不 import "nanopb.proto"，
+# 从而 Python 侧生成的 minirpc_pb2.py 零 nanopb 依赖。
+#
+# 格式：<message>.<field> <option>:<value>
+# 名字带 package 前缀，支持 Python fnmatch 通配。
+
+minirpc.DeviceInfo.name   max_size:32
+minirpc.StatusFrame.joint max_count:8

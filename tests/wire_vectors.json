@@ -1,0 +1,102 @@
+{
+  "generator": "tests/gen_wire_vectors.py",
+  "note": "Python protobuf 运行时产出的线格式黄金向量，供 tests/test_wire.c 用 nanopb 解码+重编码逐字节复核",
+  "vectors": [
+    {
+      "name": "DeviceInfo/normal",
+      "msg": "DeviceInfo",
+      "hex": "08f8acd19101120b6d696e697270632d6465761d00001242",
+      "len": 24
+    },
+    {
+      "name": "DeviceInfo/all_default",
+      "msg": "DeviceInfo",
+      "hex": "",
+      "len": 0
+    },
+    {
+      "name": "DeviceInfo/max_name",
+      "msg": "DeviceInfo",
+      "hex": "0801121f414141414141414141414141414141414141414141414141414141414141411d0000c0bf",
+      "len": 40
+    },
+    {
+      "name": "SetLedReq/normal",
+      "msg": "SetLedReq",
+      "hex": "08011064",
+      "len": 4
+    },
+    {
+      "name": "SetLedReq/all_default",
+      "msg": "SetLedReq",
+      "hex": "",
+      "len": 0
+    },
+    {
+      "name": "IntResult/negative",
+      "msg": "IntResult",
+      "hex": "08ffffffffffffffffff01",
+      "len": 11
+    },
+    {
+      "name": "IntResult/positive",
+      "msg": "IntResult",
+      "hex": "08ffffffff07",
+      "len": 6
+    },
+    {
+      "name": "IntResult/zero",
+      "msg": "IntResult",
+      "hex": "",
+      "len": 0
+    },
+    {
+      "name": "FloatValue/positive",
+      "msg": "FloatValue",
+      "hex": "0d00006040",
+      "len": 5
+    },
+    {
+      "name": "FloatValue/negative",
+      "msg": "FloatValue",
+      "hex": "0d000000be",
+      "len": 5
+    },
+    {
+      "name": "FloatValue/zero",
+      "msg": "FloatValue",
+      "hex": "",
+      "len": 0
+    },
+    {
+      "name": "ScanResult/normal",
+      "msg": "ScanResult",
+      "hex": "08071081deb7de0a",
+      "len": 8
+    },
+    {
+      "name": "ScanResult/all_default",
+      "msg": "ScanResult",
+      "hex": "",
+      "len": 0
+    },
+    {
+      "name": "StatusFrame/normal",
+      "msg": "StatusFrame",
+      "hex": "082a12100000803f0000004000006040000088c018818002",
+      "len": 24
+    },
+    {
+      "name": "StatusFrame/empty_joint",
+      "msg": "StatusFrame",
+      "hex": "0801",
+      "len": 2
+    },
+    {
+      "name": "StatusFrame/max_joint",
+      "msg": "StatusFrame",
+      "hex": "08021220000000000000803f0000004000004040000080400000a0400000c0400000e04018ff01",
+      "len": 39
+    }
+  ]
+}
