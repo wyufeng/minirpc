@@ -19,7 +19,7 @@ import "google/protobuf/descriptor.proto";
 //      这是本项目的拓扑约束（从核不能直接与上位机对话，主核须转发），
 //      不是 protobuf 的概念。
 //
-// 选项号选在 50001/50002，避开 protobuf 官方与常见第三方占用区间。
+// 选项号选在 50001/50002/50003，避开 protobuf 官方与常见第三方占用区间。
 extend google.protobuf.MethodOptions {
   // 显式方法号。0 表示未分配（生成器会报错，不允许隐式按顺序编号）。
   uint32 mrpc_method_id = 50001;
@@ -27,6 +27,15 @@ extend google.protobuf.MethodOptions {
   // true  = 该方法在远端端点实现，本端只做 stub（发起调用 / 转发）。
   // false = 该方法在本端实现（默认）。
   bool mrpc_remote = 50002;
+
+  // true  = 该方法允许被异步执行（耗时方法）。
+  //        开启 MRPC_ENABLE_ASYNC 且端点注入了 OSAL 时，
+  //        该方法会被投递到 OSAL 后台执行，不再占用 poll 的调用栈。
+  // false = 同步执行（默认）。
+  //
+  // **线程安全契约**：标记为 async 的方法，其 impl 必须线程安全 ——
+  // 同一方法的多个实例可能并发进入（详见 docs/并行调用异步化设计.md §7）。
+  bool mrpc_async = 50003;
 }
 
 // ---------------------------------------------------------------- 控制面
@@ -86,6 +95,9 @@ service Device {
   }
   rpc scanStart (Void) returns (IntResult) {
     option (minirpc.mrpc_method_id) = 3;
+    // 耗时方法：允许被投递到 OSAL 后台执行（并行调用异步化）。
+    // impl 必须是线程安全的 —— 同一方法的多个实例可能并发进入。
+    option (minirpc.mrpc_async) = true;
   }
   rpc scanGet (IntResult) returns (ScanResult) {
     option (minirpc.mrpc_method_id) = 4;
@@ -101,5 +113,7 @@ service Motor {
   }
   rpc calibrate (Void) returns (IntResult) {
     option (minirpc.mrpc_method_id) = 7;
+    // 耗时方法：允许被投递到 OSAL 后台执行（并行调用异步化）。
+    option (minirpc.mrpc_async) = true;
   }
 }

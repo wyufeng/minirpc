@@ -6,6 +6,14 @@
 
 #include "minirpc.h"
 
+/*
+ * 异步执行运行时（job 池 / 状态机 / worker）。
+ *
+ * 宏 MRPC_ENABLE_ASYNC 为 0 时本头里的声明全部被剔除，
+ * 调用点也由 #if 包住 —— 异步代码完全不编入。
+ */
+#include "minirpc_async.h"
+
 #include <string.h>
 
 /*
@@ -223,6 +231,40 @@ int mrpc_endpoint_is_tracked(const mrpc_endpoint *ep, uint16_t req_id)
     return 0;
 }
 
+/* ------------------------------------------------------------ 异步并行 */
+
+/*
+ * 注入 OSAL。
+ *
+ * 宏 MRPC_ENABLE_ASYNC 为 0 时本函数仍然存在且安全：只存指针，不生效
+ * （异步方法仍然同步执行）。这样上层代码不需要条件编译。
+ */
+void mrpc_endpoint_set_osal(mrpc_endpoint *ep, const mrpc_osal_ops *osal)
+{
+    if (ep == NULL) {
+        return;
+    }
+    ep->osal = osal;
+}
+
+/* 设置传给 osal 回调的私有上下文（多个端点可共用同一份 vtable） */
+void mrpc_endpoint_set_osal_user(mrpc_endpoint *ep, void *user)
+{
+    if (ep == NULL) {
+        return;
+    }
+    ep->osal_user = user;
+}
+
+/* 设置异步 job 的默认超时（毫秒）。0 = 使用编译期默认 */
+void mrpc_endpoint_set_async_timeout(mrpc_endpoint *ep, uint32_t timeout_ms)
+{
+    if (ep == NULL) {
+        return;
+    }
+    ep->async_timeout_ms = timeout_ms;
+}
+
 /* ------------------------------------------------------------ 转发映射表 */
 
 void mrpc_forward_init(mrpc_forward_table *t)
@@ -396,11 +438,19 @@ static int encode_result(const mrpc_method_entry *m, mrpc_codec codec, const voi
  *
  * neg 是本端点的协商状态：LAYOUT 分支必须校验它（见下面 S-4 的说明）。
  *
+ * out_written（可为 NULL）回填「实际写入 args_buf 的字节数」：
+ * 异步路径要把参数从栈上暂存区拷进 job->args，必须知道拷多少字节。
+ *
  * 返回 MRPC_OK / 错误码。
  */
 static int decode_args(const mrpc_method_entry *m, const mrpc_negotiation *neg, uint8_t flags,
-                       const uint8_t *payload, uint16_t payload_len, void *args_buf, size_t args_cap)
+                       const uint8_t *payload, uint16_t payload_len, void *args_buf, size_t args_cap,
+                       uint16_t *out_written)
 {
+    if (out_written != NULL) {
+        *out_written = 0;
+    }
+
     if (m == NULL) {
         return MRPC_OK;
     }
@@ -434,6 +484,9 @@ static int decode_args(const mrpc_method_entry *m, const mrpc_negotiation *neg, 
             return MRPC_ERR_DECODE;
         }
         memcpy(args_buf, payload, m->layout_args_size);
+        if (out_written != NULL) {
+            *out_written = m->layout_args_size;
+        }
         return MRPC_OK;
     }
 
@@ -442,6 +495,9 @@ static int decode_args(const mrpc_method_entry *m, const mrpc_negotiation *neg, 
     }
     if (m->decode(payload, payload_len, args_buf) != 0) {
         return MRPC_ERR_DECODE;
+    }
+    if (out_written != NULL) {
+        *out_written = m->args_size;
     }
     return MRPC_OK;
 }
@@ -569,6 +625,7 @@ static int mrpc_dispatch_request(mrpc_endpoint *ep, mrpc_forward_table *fwd, uin
     mrpc_scratch ret_scratch;
     void *args_buf = args_scratch.bytes_;
     void *ret_buf = ret_scratch.bytes_;
+    uint16_t args_len = 0; /* 解码实际写入的字节数（异步路径要拷进 job->args） */
 
     /*
      * 结构体尺寸硬校验：请求/响应结构体都必须放得进暂存区。
@@ -581,7 +638,7 @@ static int mrpc_dispatch_request(mrpc_endpoint *ep, mrpc_forward_table *fwd, uin
 
     if (m->args_size > 0 || m->layout_args_size > 0) {
         int rc = decode_args(m, &ep->neg, flags, payload, payload_len, args_buf,
-                             MRPC_SCRATCH_CAPACITY);
+                             MRPC_SCRATCH_CAPACITY, &args_len);
         if (rc != MRPC_OK) {
             mrpc_send_error(ep, method_id, req_id, rc);
             return MRPC_OK;
@@ -595,6 +652,35 @@ static int mrpc_dispatch_request(mrpc_endpoint *ep, mrpc_forward_table *fwd, uin
     if (m->ret_size > 0) {
         memset(ret_buf, 0, m->ret_size);
     }
+
+#if MRPC_ENABLE_ASYNC
+    /*
+     * 异步拦截（设计契约 §4.1）。
+     *
+     * 三个降级条件（不满足就是同步执行，行为与异步路径完全等价）：
+     *   - 方法未标记 async_capable
+     *   - 端点未注入 OSAL（ep->osal == NULL）
+     *   - 请求是 ONEWAY —— ONEWAY 走的是 mrpc_dispatch_view 的独立分支，
+     *     根本到不了这里，天然同步（设计契约 决策五）
+     */
+    if (m->async_capable && ep->osal != NULL && ep->osal->post != NULL) {
+        int arc = mrpc_async_submit(ep, m, method_id, req_id, args_buf, args_len);
+        if (arc == MRPC_OK) {
+            /*
+             * 投递成功：**本帧不回任何响应**。
+             * 响应在后续某轮 poll 里由 poll 线程统一编码发出。
+             */
+            return MRPC_OK;
+        }
+        /*
+         * 投递失败（job 池满 / pending 表满 / OSAL post 失败）：
+         * 回 MRPC_ERR_NO_SPACE 背压，**不静默丢弃**。
+         * 槽位与 req_id 已由 mrpc_async_submit 回收。
+         */
+        mrpc_send_error(ep, method_id, req_id, MRPC_ERR_NO_SPACE);
+        return MRPC_OK;
+    }
+#endif
 
     int rc = m->impl((m->args_size > 0) ? args_buf : NULL, (m->ret_size > 0) ? ret_buf : NULL);
     if (rc != MRPC_OK) {
@@ -656,7 +742,7 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
         }
         if (m->args_size > 0 || m->layout_args_size > 0) {
             int rc = decode_args(m, &ep->neg, flags, payload, payload_len, args_buf,
-                                 MRPC_SCRATCH_CAPACITY);
+                                 MRPC_SCRATCH_CAPACITY, NULL);
             if (rc != MRPC_OK) {
                 return rc;
             }
@@ -727,6 +813,17 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
          */
         if (mrpc_endpoint_is_tracked(ep, req_id)) {
             void *ctx = mrpc_endpoint_find(ep, req_id);
+#if MRPC_ENABLE_ASYNC
+            /*
+             * 异步 job 的 pending 登记（ctx = job 指针）：
+             * 一帧响应撞上同一个 req_id 时**不能**按普通响应处理 ——
+             * 那会误 untrack 掉在途的异步 job，还会把 job 指针当成用户 ctx
+             * 回调出去。直接忽略。
+             */
+            if (mrpc_async_ctx_is_job(ep, ctx)) {
+                return MRPC_OK;
+            }
+#endif
             mrpc_endpoint_untrack(ep, req_id);
             if (ep->on_response != NULL) {
                 ep->on_response(ep, ctx, method_id, req_id, type, payload, payload_len);
@@ -757,35 +854,42 @@ int mrpc_dispatch(mrpc_endpoint *ep, mrpc_forward_table *fwd, const uint8_t *fra
 int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd)
 {
     mrpc_frame_view view;
+    int rc;
 
     if (ep == NULL || ep->ops == NULL || ep->ops->recv_frame_view == NULL) {
         return MRPC_ERR_DISPATCH;
     }
 
     memset(&view, 0, sizeof(view));
-    int rc = ep->ops->recv_frame_view(ep->link, &view);
-    if (rc != MRPC_OK) {
-        /*
-         * 本轮没有数据，但**仍然要扫描在途表**：
-         * 超时回收不能只在「收到帧」时发生，否则链路安静下来后
-         * 超时的调用永远等不到回调（调用方会一直挂着）。
-         */
-        mrpc_client_expire(ep);
-        return rc;
-    }
-    if (view.frame == NULL || view.frame_len == 0) {
-        mrpc_client_expire(ep);
-        return MRPC_ERR_TIMEOUT;
+    rc = ep->ops->recv_frame_view(ep->link, &view);
+    if (rc == MRPC_OK && view.frame != NULL && view.frame_len != 0) {
+        rc = mrpc_dispatch_view(ep, fwd, &view);
+
+        /* 视图用完，归还链路资源（共享内存链路在此释放槽位） */
+        if (ep->ops->on_view_consumed != NULL) {
+            ep->ops->on_view_consumed(ep->link);
+        }
+    } else if (rc == MRPC_OK) {
+        /* 取到了「空帧」：等价于本轮没有数据 */
+        rc = MRPC_ERR_TIMEOUT;
     }
 
-    rc = mrpc_dispatch_view(ep, fwd, &view);
+#if MRPC_ENABLE_ASYNC
+    /*
+     * 扫描异步 job 池（设计契约 §8 的 poll 顺序：收帧分发 → 扫 job 池 → 扫在途表）。
+     *
+     * **无论本轮有没有收到帧都要扫**：链路安静时完成的 job 如果不扫，
+     * 响应会一直排队，直到下一帧到来才发得出去。
+     */
+    mrpc_async_scan(ep);
+#endif
 
-    /* 视图用完，归还链路资源（共享内存链路在此释放槽位） */
-    if (ep->ops->on_view_consumed != NULL) {
-        ep->ops->on_view_consumed(ep->link);
-    }
-
-    /* 每轮 poll 结束时回收超时的客户端调用（设计契约 §2.6） */
+    /*
+     * 每轮 poll 结束时回收超时的客户端调用（设计契约 §2.6）。
+     *
+     * 超时回收不能只在「收到帧」时发生，否则链路安静下来后
+     * 超时的调用永远等不到回调（调用方会一直挂着）。
+     */
     mrpc_client_expire(ep);
     return rc;
 }

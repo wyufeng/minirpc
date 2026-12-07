@@ -26,13 +26,23 @@ extern "C" {
  *   - 请求消息无字段 → 不带 args 参数
  *   - 响应消息无字段 → 不带 result 参数
  * 返回 MRPC_OK 表示成功，其余值作为错误码回给调用方。
+ *
+ * 线程安全契约（仅对标记了 (minirpc.mrpc_async) 的方法）：
+ *   开启 MRPC_ENABLE_ASYNC 且端点注入了 OSAL 时，异步方法会被投递到
+ *   OSAL 后台执行 —— **同一方法的多个实例可能并发进入 impl**。
+ *   因此这些方法的 impl 必须自行保证线程安全（资源不可并发时在 impl
+ *   内部串行化；框架不感知资源）。详见 docs/并行调用异步化设计.md §7。
  */
 int mrpc_impl_Device_getInfo(minirpc_DeviceInfo *result);
 int mrpc_impl_Device_setLed(const minirpc_SetLedReq *args, minirpc_IntResult *result);
+
+/* Device.scanStart 允许异步执行：impl 必须线程安全（同一方法的多个实例可能并发进入） */
 int mrpc_impl_Device_scanStart(minirpc_IntResult *result);
 int mrpc_impl_Device_scanGet(const minirpc_IntResult *args, minirpc_ScanResult *result);
 int mrpc_impl_Motor_setSpeed(const minirpc_FloatValue *args, minirpc_IntResult *result);
 int mrpc_impl_Motor_getSpeed(minirpc_FloatValue *result);
+
+/* Motor.calibrate 允许异步执行：impl 必须线程安全（同一方法的多个实例可能并发进入） */
 int mrpc_impl_Motor_calibrate(minirpc_IntResult *result);
 
 /* 覆盖全部消息布局的哈希（编译期常量）：

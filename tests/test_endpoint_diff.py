@@ -62,12 +62,13 @@ from minirpc.frame import (  # noqa: E402
 from minirpc.server import RpcServer  # noqa: E402
 
 # ---------------------------------------------------------------- 方法号
-
 MID_ECHO = 1
 MID_WIDE = 2
 MID_DECODE_FAIL = 3
 MID_IMPL_FAIL = 4
+MID_ASYNC = 5
 MID_UNKNOWN = 99
+
 
 # ---------------------------------------------------------------- 测试 codec
 
@@ -84,6 +85,7 @@ class DiffCodec:
         "Wide": MID_WIDE,
         "DecodeFail": MID_DECODE_FAIL,
         "ImplFail": MID_IMPL_FAIL,
+        "Async": MID_ASYNC,
         "Unknown": MID_UNKNOWN,
     }
 
@@ -177,6 +179,10 @@ class DiffEnv:
         self.server.register("Echo", self._echo_impl)
         self.server.register("Wide", self._echo_impl)
         self.server.register("ImplFail", self._impl_fail_impl)
+        # Async —— C 侧走异步路径（投递到 OSAL），Python 侧走同步路径。
+        # 异步化只改服务端执行时机，不改帧格式与错误码编码，
+        # 因此两侧的事件序列必须逐条相同（设计契约 §9.4）。
+        self.server.register("Async", self._echo_impl)
         # DecodeFail **要注册**（否则会被当成未知方法 → -1）：
         # 它注册了但 codec.unpack_args 会抛异常 → 回 -2，与 C 侧解码失败的路径对齐。
         self.server.register("DecodeFail", self._echo_impl)
@@ -293,6 +299,21 @@ def run_case_timeout(env: DiffEnv) -> None:
     env.log.append("end")
 
 
+def run_case_async(env: DiffEnv) -> None:
+    """异步路径对拍：C 侧投递到 OSAL 后回响应，Python 侧同步回响应。
+
+    两者的事件序列必须逐条相同 —— 异步化只改执行时机。
+    """
+    env.log.append("case async")
+    try:
+        raw = env.client.call("Async", unpack_result=lambda d: d, value=0x0A0B0C0D, timeout=1.0)
+    except RpcError as exc:
+        env.log.append(cb_line(MID_ASYNC, 1, exc.code, b"", None))
+    else:
+        env.log.append(cb_line(MID_ASYNC, 1, 0, raw, decode_value(raw)))
+    env.log.append("end")
+
+
 CASES: List[Tuple[str, Callable[[DiffEnv], None]]] = [
     ("basic", run_case_basic),
     ("unknown_method", run_case_unknown_method),
@@ -300,6 +321,7 @@ CASES: List[Tuple[str, Callable[[DiffEnv], None]]] = [
     ("impl_fail", run_case_impl_fail),
     ("req_mismatch", run_case_req_mismatch),
     ("timeout", run_case_timeout),
+    ("async", run_case_async),
 ]
 
 

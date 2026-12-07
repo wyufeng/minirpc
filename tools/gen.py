@@ -21,6 +21,7 @@ minirpc 代码生成器（descriptor 驱动）
 
     option (minirpc.mrpc_method_id) = 3;   → 显式方法号
     option (minirpc.mrpc_remote) = true;   → 该方法在远端实现
+    option (minirpc.mrpc_async) = true;    → 该方法允许异步执行（耗时方法）
 
 nanopb 的 max_size / max_count 约束放在 idl/minirpc.options 里
 （idl 目录随 C5 实测工程走，见 bench/esp32-c5/idl/）
@@ -133,11 +134,13 @@ class Message:
 
 class Method:
     def __init__(self, svc_name: str, md: descriptor_pb2.MethodDescriptorProto,
-                 mid: int, remote: bool):
+                 mid: int, remote: bool, async_capable: bool):
         self.service = svc_name
         self.name = md.name
         self.method_id = mid
         self.remote = remote
+        # 允许异步执行（耗时方法）：生成器产出 async_capable（默认 0）
+        self.async_capable = async_capable
         self.req_type = md.input_type.lstrip(".")  # 全名
         self.ret_type = md.output_type.lstrip(".")
 
@@ -213,6 +216,7 @@ class Model:
         pb2 = load_pb2_module(pb2_path)
         self.ext_method_id = pb2.mrpc_method_id
         self.ext_remote = pb2.mrpc_remote
+        self.ext_async = pb2.mrpc_async
 
         fds = descriptor_pb2.FileDescriptorSet()
         with open(desc_path, "rb") as f:
@@ -245,13 +249,16 @@ class Model:
                         "方法号必须显式分配，不允许按声明顺序隐式编号")
                 mid = opts.Extensions[self.ext_method_id]
                 remote = bool(opts.Extensions[self.ext_remote]) if opts.HasExtension(self.ext_remote) else False
+                async_capable = (
+                    bool(opts.Extensions[self.ext_async]) if opts.HasExtension(self.ext_async) else False
+                )
                 if mid == 0:
                     raise SystemExit(f"{svc.name}.{md.name} 的 method_id 为 0（0 表示未分配）")
                 if mid in seen_ids:
                     raise SystemExit(
                         f"方法号冲突：{seen_ids[mid]} 与 {svc.name}.{md.name} 都用了 {mid}")
                 seen_ids[mid] = f"{svc.name}.{md.name}"
-                self.methods.append(Method(svc.name, md, mid, remote))
+                self.methods.append(Method(svc.name, md, mid, remote, async_capable))
 
         if not self.methods:
             raise SystemExit("descriptor 里没有任何方法")
@@ -363,6 +370,12 @@ def gen_service_h(model: Model) -> str:
     L.append(" *   - 请求消息无字段 → 不带 args 参数")
     L.append(" *   - 响应消息无字段 → 不带 result 参数")
     L.append(" * 返回 MRPC_OK 表示成功，其余值作为错误码回给调用方。")
+    L.append(" *")
+    L.append(" * 线程安全契约（仅对标记了 (minirpc.mrpc_async) 的方法）：")
+    L.append(" *   开启 MRPC_ENABLE_ASYNC 且端点注入了 OSAL 时，异步方法会被投递到")
+    L.append(" *   OSAL 后台执行 —— **同一方法的多个实例可能并发进入 impl**。")
+    L.append(" *   因此这些方法的 impl 必须自行保证线程安全（资源不可并发时在 impl")
+    L.append(" *   内部串行化；框架不感知资源）。详见 docs/并行调用异步化设计.md §7。")
     L.append(" */")
     for m in model.methods:
         req = model.msg(m.req_type)
@@ -372,6 +385,10 @@ def gen_service_h(model: Model) -> str:
             params.append(f"const {req.ctype} *args")
         if not ret.is_empty:
             params.append(f"{ret.ctype} *result")
+        if m.async_capable:
+            L.append("")
+            L.append(f"/* {m.service}.{m.name} 允许异步执行：impl 必须线程安全"
+                     f"（同一方法的多个实例可能并发进入） */")
         L.append(f"int mrpc_impl_{m.service}_{m.name}({', '.join(params)});")
     L.append("")
     L.append("/* 覆盖全部消息布局的哈希（编译期常量）：")
@@ -492,7 +509,8 @@ def gen_service_c(model: Model) -> str:
         L.append(f"        {args_size}, {ret_size}, {1 if m.remote else 0}u, {capable}u,")
         L.append(f"        {dec}, {enc},")
         L.append(f"        {layout_args}, {layout_ret},")
-        L.append(f"        mrpc_call_{m.service}_{m.name}")
+        L.append(f"        mrpc_call_{m.service}_{m.name},")
+        L.append(f"        {1 if m.async_capable else 0}u")
         L.append("    },")
     L.append("};")
     L.append("")
@@ -617,7 +635,7 @@ def gen_py_types(model: Model) -> str:
         L.append("")
         L.append("")
 
-    L.append("# 方法 ID → 服务/方法/请求类型/响应类型/是否远端实现")
+    L.append("# 方法 ID → 服务/方法/请求类型/响应类型/是否远端实现/是否允许异步")
     L.append("METHODS: Dict[int, Dict[str, Any]] = {")
     for m in model.methods:
         L.append(f"    {m.method_id}: {{")
@@ -626,6 +644,7 @@ def gen_py_types(model: Model) -> str:
         L.append(f'        "args": "{m.req_type}",')
         L.append(f'        "ret": "{m.ret_type}",')
         L.append(f'        "remote": {m.remote},')
+        L.append(f'        "async": {m.async_capable},')
         L.append("    },")
     L.append("}")
     L.append("")

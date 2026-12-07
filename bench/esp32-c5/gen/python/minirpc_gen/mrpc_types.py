@@ -159,7 +159,7 @@ def unpack_ret_Motor_calibrate(data: bytes) -> Any:
     return msg
 
 
-# 方法 ID → 服务/方法/请求类型/响应类型/是否远端实现
+# 方法 ID → 服务/方法/请求类型/响应类型/是否远端实现/是否允许异步
 METHODS: Dict[int, Dict[str, Any]] = {
     1: {
         "service": "Device",
@@ -167,6 +167,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.Void",
         "ret": "minirpc.DeviceInfo",
         "remote": False,
+        "async": False,
     },
     2: {
         "service": "Device",
@@ -174,6 +175,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.SetLedReq",
         "ret": "minirpc.IntResult",
         "remote": True,
+        "async": False,
     },
     3: {
         "service": "Device",
@@ -181,6 +183,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.Void",
         "ret": "minirpc.IntResult",
         "remote": False,
+        "async": True,
     },
     4: {
         "service": "Device",
@@ -188,6 +191,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.IntResult",
         "ret": "minirpc.ScanResult",
         "remote": False,
+        "async": False,
     },
     5: {
         "service": "Motor",
@@ -195,6 +199,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.FloatValue",
         "ret": "minirpc.IntResult",
         "remote": False,
+        "async": False,
     },
     6: {
         "service": "Motor",
@@ -202,6 +207,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.Void",
         "ret": "minirpc.FloatValue",
         "remote": False,
+        "async": False,
     },
     7: {
         "service": "Motor",
@@ -209,6 +215,7 @@ METHODS: Dict[int, Dict[str, Any]] = {
         "args": "minirpc.Void",
         "ret": "minirpc.IntResult",
         "remote": False,
+        "async": True,
     },
 }
 

@@ -24,6 +24,14 @@
 #include "minirpc_link.h"
 
 /*
+ * OSAL 抽象层（mrpc_osal_ops vtable）：并行调用异步化的移植接口。
+ *
+ * 形状与 mrpc_link_ops 同构（函数指针 vtable 注入），框架本体不依赖任何
+ * 具体 OS/RTOS。依据：docs/并行调用异步化设计.md §2。
+ */
+#include "minirpc_osal.h"
+
+/*
  * 客户端方向（异步调用）的接口：mrpc_client_codec / mrpc_call_async /
  * 在途表 / mrpc_endpoint_set_time。
  *
@@ -78,6 +86,88 @@ extern "C" {
 #ifndef MRPC_SCRATCH_BYTES
 #define MRPC_SCRATCH_BYTES 256u
 #endif
+
+/* ------------------------------------------------------------ 异步并行能力 */
+
+/*
+ * 异步并行能力开关。
+ *
+ * 未定义或 0：异步相关代码**完全不编入**，产物与同步框架等价，
+ *             端点上连 job 池字段都不存在（零内存成本）。
+ * 1：编入异步路径；是否真的异步还取决于端点是否注入了 OSAL
+ *    （未注入时异步方法同步执行，行为完全等价）。
+ *
+ * 依据：docs/并行调用异步化设计.md §6。
+ */
+#ifndef MRPC_ENABLE_ASYNC
+#define MRPC_ENABLE_ASYNC 0
+#endif
+
+/*
+ * 异步 job 池容量：同一端点最多同时有多少个异步方法在跑。
+ *
+ * 这是**上限**，实际并发由 OSAL 侧的 worker 数量与业务资源决定。
+ * 编译期覆盖：-DMRPC_MAX_ASYNC_JOBS=8
+ */
+#ifndef MRPC_MAX_ASYNC_JOBS
+#define MRPC_MAX_ASYNC_JOBS 4u
+#endif
+
+/*
+ * 异步 job 的默认超时（毫秒）。
+ *
+ * 端点可用 mrpc_endpoint_set_async_timeout() 覆盖；0 = 使用本值。
+ * 超时后框架回 MRPC_ERR_TIMEOUT 错误帧（不静默丢弃）。
+ */
+#ifndef MRPC_DEFAULT_ASYNC_TIMEOUT_MS
+#define MRPC_DEFAULT_ASYNC_TIMEOUT_MS 5000u
+#endif
+
+#if MRPC_ENABLE_ASYNC
+
+/* 异步 job 的状态机取值（见 docs/并行调用异步化设计.md §4.3） */
+#define MRPC_ASYNC_FREE 0u    /* 空闲槽位 */
+#define MRPC_ASYNC_QUEUED 1u  /* 已投递，等待 worker 接手 */
+#define MRPC_ASYNC_RUNNING 2u /* worker 正在执行 impl */
+#define MRPC_ASYNC_READY 3u   /* worker 已写完 ret，等 poll 线程回包 */
+#define MRPC_ASYNC_TIMEOUT 4u /* 已判超时并回过错误帧，等 worker 收尾 */
+
+/*
+ * 异步 job。
+ *
+ * 生命周期：FREE → QUEUED → RUNNING → READY →（回包）→ FREE
+ *                                    ↘ TIMEOUT →（回错误帧）→ 等 worker_done → FREE
+ *
+ * 线程模型（见设计契约 §2.3）：
+ *   - 槽位的分配 / 释放：poll 线程独占
+ *   - args / ret：worker 独占写入，poll 线程只读
+ *   - state / worker_done：双方读写，靠 OSAL 的 lock/unlock 保证可见性
+ */
+typedef struct mrpc_async_job {
+    uint8_t state;       /* MRPC_ASYNC_* */
+    uint8_t worker_done; /* worker 是否已写完 ret 并置位（1 = 是） */
+    uint16_t method_id;
+    uint16_t req_id;
+    uint32_t deadline_ms;
+
+    /* impl 的返回值：MRPC_OK = 成功，其余作为错误码回给对端 */
+    int rc;
+
+    /*
+     * 所属端点（worker 需要它来取 OSAL 的 lock/unlock 做屏障）。
+     * 设计契约 §5.1 的结构体清单里没有这一项 —— 它是本实现的补充。
+     */
+    mrpc_endpoint *ep;
+
+    /*
+     * 参数与返回值的暂存副本。
+     * 尺寸取 MRPC_MAX_STRUCT_SIZE（与框架现有上限一致）。
+     */
+    uint8_t args[MRPC_MAX_STRUCT_SIZE];
+    uint8_t ret[MRPC_MAX_STRUCT_SIZE];
+} mrpc_async_job;
+
+#endif /* MRPC_ENABLE_ASYNC */
 
 /* ------------------------------------------------------------ 传输层接口 */
 
@@ -157,6 +247,31 @@ struct mrpc_endpoint {
 
     /* 端点时钟（毫秒）：由上层用 mrpc_endpoint_set_time() 周期性刷新 */
     uint32_t now_ms;
+
+    /* ------------------------------------------------------------ 异步并行 */
+
+    /*
+     * OSAL 抽象层（NULL = 本端点不做异步，异步方法同步执行）。
+     *
+     * 生命周期由调用方保证（框架只存指针）。
+     */
+    const mrpc_osal_ops *osal;
+
+    /*
+     * 传给 osal 回调的私有上下文。
+     *
+     * 单独一个字段而不是塞进 mrpc_osal_ops，是为了让**多个端点可以共用同一份
+     * OSAL 实现**（函数指针 vtable 一份，user 各不相同）。
+     */
+    void *osal_user;
+
+    /* 异步 job 的默认超时（毫秒）。0 = 使用编译期默认 MRPC_DEFAULT_ASYNC_TIMEOUT_MS */
+    uint32_t async_timeout_ms;
+
+#if MRPC_ENABLE_ASYNC
+    /* 异步 job 池（宏关闭时该字段完全不编入，零内存成本） */
+    mrpc_async_job jobs[MRPC_MAX_ASYNC_JOBS];
+#endif
 };
 
 /*
@@ -210,6 +325,33 @@ void *mrpc_endpoint_find(mrpc_endpoint *ep, uint16_t req_id);
  * 需要区分时用本函数。
  */
 int mrpc_endpoint_is_tracked(const mrpc_endpoint *ep, uint16_t req_id);
+
+/* ------------------------------------------------------------ 异步并行 */
+
+/*
+ * 给端点注入 OSAL。
+ *
+ * 必须在端点初始化之后、开始收帧之前调用。
+ * osal 传 NULL 表示不做异步（异步方法同步执行）。
+ * osal 的生命周期由调用方保证（框架只存指针）。
+ *
+ * 宏 MRPC_ENABLE_ASYNC 为 0 时本函数仍然存在且安全：只存指针，不生效。
+ */
+void mrpc_endpoint_set_osal(mrpc_endpoint *ep, const mrpc_osal_ops *osal);
+
+/*
+ * 设置传给 osal 回调的私有上下文。
+ *
+ * 与 mrpc_endpoint_set_osal 分开是为了让多个端点共用同一份 OSAL 实现：
+ * vtable 一份，user 各不相同。
+ */
+void mrpc_endpoint_set_osal_user(mrpc_endpoint *ep, void *user);
+
+/*
+ * 设置本端点异步 job 的默认超时（毫秒）。
+ * 传 0 表示使用编译期默认 MRPC_DEFAULT_ASYNC_TIMEOUT_MS。
+ */
+void mrpc_endpoint_set_async_timeout(mrpc_endpoint *ep, uint32_t timeout_ms);
 
 /* ------------------------------------------------------------ 转发映射表 */
 
@@ -308,6 +450,25 @@ typedef struct {
     uint16_t layout_ret_size;
 
     int (*impl)(const void *args, void *result);
+
+    /*
+     * 异步可行（编译期属性，生成器给出）：
+     *   1 = 该方法允许被投递到 OSAL 后台执行
+     *   0 = 必须同步执行
+     *
+     * 与 mrpc_method_entry.remote / layout_capable 同构。
+     * 仅当编译期开启 MRPC_ENABLE_ASYNC 时该字段才被框架读取。
+     *
+     * **位置说明**：本字段放在结构体末尾（而不是紧跟 layout_capable），
+     * 是为了保持既有手写方法表（位置初始化）的源码兼容 —— 插在中间会让
+     * 全部既有方法表的 decode / encode / impl 函数指针整体错位。
+     * 契约 §3.1 只规定字段语义，未规定其在结构体中的位置。
+     *
+     * **线程安全契约**：async_capable == 1 的方法，其 impl 必须线程安全 ——
+     * 同一方法的多个实例可能并发进入（并发度由 job 池容量与 OSAL worker 数
+     * 决定）。每次调用有独立的 args / ret 缓冲，框架不共享。
+     */
+    uint8_t async_capable;
 } mrpc_method_entry;
 
 extern const mrpc_method_entry mrpc_methods[];

@@ -68,6 +68,14 @@ typedef struct mrpc_link_ops {
      * 返回：MRPC_OK 且 out->frame_len > 0 表示取到帧；
      *       MRPC_ERR_TIMEOUT 表示超时（无数据）；
      *       其他为错误。
+     *
+     * **异步模式下的必要条件**（见 docs/并行调用异步化设计.md §8）：
+     * 本函数必须**有界返回** —— 无数据时返回 MRPC_ERR_TIMEOUT，
+     * 不得无限阻塞。否则 poll 线程永远回不到「扫描 job 池」那一步，
+     * 已在后台完成的异步响应会一直排队，直到下一帧到来才被发出。
+     *
+     * 这不是新增约束：MRPC_ERR_TIMEOUT 早已在契约里，只是异步化把它
+     * 从「可选」变成「异步模式下的必要条件」。
      */
     int (*recv_frame_view)(mrpc_link *link, mrpc_frame_view *out);
 

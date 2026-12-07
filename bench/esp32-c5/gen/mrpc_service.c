@@ -176,49 +176,56 @@ const mrpc_method_entry mrpc_methods[] = {
         0u, (uint16_t)sizeof(minirpc_DeviceInfo), 0u, 1u,
         NULL, mrpc_encode_Device_getInfo,
         0u, (uint16_t)sizeof(minirpc_DeviceInfo),
-        mrpc_call_Device_getInfo
+        mrpc_call_Device_getInfo,
+        0u
     },
     {
         MRPC_MID_Device_setLed, "Device", "setLed",
         (uint16_t)sizeof(minirpc_SetLedReq), (uint16_t)sizeof(minirpc_IntResult), 1u, 1u,
         mrpc_decode_Device_setLed, mrpc_encode_Device_setLed,
         (uint16_t)sizeof(minirpc_SetLedReq), (uint16_t)sizeof(minirpc_IntResult),
-        mrpc_call_Device_setLed
+        mrpc_call_Device_setLed,
+        0u
     },
     {
         MRPC_MID_Device_scanStart, "Device", "scanStart",
         0u, (uint16_t)sizeof(minirpc_IntResult), 0u, 1u,
         NULL, mrpc_encode_Device_scanStart,
         0u, (uint16_t)sizeof(minirpc_IntResult),
-        mrpc_call_Device_scanStart
+        mrpc_call_Device_scanStart,
+        1u
     },
     {
         MRPC_MID_Device_scanGet, "Device", "scanGet",
         (uint16_t)sizeof(minirpc_IntResult), (uint16_t)sizeof(minirpc_ScanResult), 0u, 1u,
         mrpc_decode_Device_scanGet, mrpc_encode_Device_scanGet,
         (uint16_t)sizeof(minirpc_IntResult), (uint16_t)sizeof(minirpc_ScanResult),
-        mrpc_call_Device_scanGet
+        mrpc_call_Device_scanGet,
+        0u
     },
     {
         MRPC_MID_Motor_setSpeed, "Motor", "setSpeed",
         (uint16_t)sizeof(minirpc_FloatValue), (uint16_t)sizeof(minirpc_IntResult), 0u, 1u,
         mrpc_decode_Motor_setSpeed, mrpc_encode_Motor_setSpeed,
         (uint16_t)sizeof(minirpc_FloatValue), (uint16_t)sizeof(minirpc_IntResult),
-        mrpc_call_Motor_setSpeed
+        mrpc_call_Motor_setSpeed,
+        0u
     },
     {
         MRPC_MID_Motor_getSpeed, "Motor", "getSpeed",
         0u, (uint16_t)sizeof(minirpc_FloatValue), 0u, 1u,
         NULL, mrpc_encode_Motor_getSpeed,
         0u, (uint16_t)sizeof(minirpc_FloatValue),
-        mrpc_call_Motor_getSpeed
+        mrpc_call_Motor_getSpeed,
+        0u
     },
     {
         MRPC_MID_Motor_calibrate, "Motor", "calibrate",
         0u, (uint16_t)sizeof(minirpc_IntResult), 0u, 1u,
         NULL, mrpc_encode_Motor_calibrate,
         0u, (uint16_t)sizeof(minirpc_IntResult),
-        mrpc_call_Motor_calibrate
+        mrpc_call_Motor_calibrate,
+        1u
     },
 };
 

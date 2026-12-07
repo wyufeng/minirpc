@@ -15,7 +15,7 @@ _sym_db = _symbol_database.Default()
 from google.protobuf import descriptor_pb2 as google_dot_protobuf_dot_descriptor__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rminirpc.proto\x12\x07minirpc\x1a google/protobuf/descriptor.proto\"\x06\n\x04Void\"+\n\tSetLedReq\x12\n\n\x02on\x18\x01 \x01(\x08\x12\x12\n\nbrightness\x18\x02 \x01(\r\"\x19\n\tIntResult\x12\x0c\n\x04\x63ode\x18\x01 \x01(\x05\"\x1b\n\nFloatValue\x12\r\n\x05value\x18\x01 \x01(\x02\"7\n\nDeviceInfo\x12\r\n\x05model\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04temp\x18\x03 \x01(\x02\".\n\nScanResult\x12\r\n\x05\x63ount\x18\x01 \x01(\r\x12\x11\n\tssid_hash\x18\x02 \x01(\r\"8\n\x0bStatusFrame\x12\x0b\n\x03seq\x18\x01 \x01(\r\x12\r\n\x05joint\x18\x02 \x03(\x02\x12\r\n\x05\x66lags\x18\x03 \x01(\r2\xe9\x01\n\x06\x44\x65vice\x12\x33\n\x07getInfo\x12\r.minirpc.Void\x1a\x13.minirpc.DeviceInfo\"\x04\x88\xb5\x18\x01\x12:\n\x06setLed\x12\x12.minirpc.SetLedReq\x1a\x12.minirpc.IntResult\"\x08\x88\xb5\x18\x02\x90\xb5\x18\x01\x12\x34\n\tscanStart\x12\r.minirpc.Void\x1a\x12.minirpc.IntResult\"\x04\x88\xb5\x18\x03\x12\x38\n\x07scanGet\x12\x12.minirpc.IntResult\x1a\x13.minirpc.ScanResult\"\x04\x88\xb5\x18\x04\x32\xae\x01\n\x05Motor\x12\x39\n\x08setSpeed\x12\x13.minirpc.FloatValue\x1a\x12.minirpc.IntResult\"\x04\x88\xb5\x18\x05\x12\x34\n\x08getSpeed\x12\r.minirpc.Void\x1a\x13.minirpc.FloatValue\"\x04\x88\xb5\x18\x06\x12\x34\n\tcalibrate\x12\r.minirpc.Void\x1a\x12.minirpc.IntResult\"\x04\x88\xb5\x18\x07:8\n\x0emrpc_method_id\x12\x1e.google.protobuf.MethodOptions\x18\xd1\x86\x03 \x01(\r:5\n\x0bmrpc_remote\x12\x1e.google.protobuf.MethodOptions\x18\xd2\x86\x03 \x01(\x08\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\rminirpc.proto\x12\x07minirpc\x1a google/protobuf/descriptor.proto\"\x06\n\x04Void\"+\n\tSetLedReq\x12\n\n\x02on\x18\x01 \x01(\x08\x12\x12\n\nbrightness\x18\x02 \x01(\r\"\x19\n\tIntResult\x12\x0c\n\x04\x63ode\x18\x01 \x01(\x05\"\x1b\n\nFloatValue\x12\r\n\x05value\x18\x01 \x01(\x02\"7\n\nDeviceInfo\x12\r\n\x05model\x18\x01 \x01(\r\x12\x0c\n\x04name\x18\x02 \x01(\t\x12\x0c\n\x04temp\x18\x03 \x01(\x02\".\n\nScanResult\x12\r\n\x05\x63ount\x18\x01 \x01(\r\x12\x11\n\tssid_hash\x18\x02 \x01(\r\"8\n\x0bStatusFrame\x12\x0b\n\x03seq\x18\x01 \x01(\r\x12\r\n\x05joint\x18\x02 \x03(\x02\x12\r\n\x05\x66lags\x18\x03 \x01(\r2\xed\x01\n\x06\x44\x65vice\x12\x33\n\x07getInfo\x12\r.minirpc.Void\x1a\x13.minirpc.DeviceInfo\"\x04\x88\xb5\x18\x01\x12:\n\x06setLed\x12\x12.minirpc.SetLedReq\x1a\x12.minirpc.IntResult\"\x08\x88\xb5\x18\x02\x90\xb5\x18\x01\x12\x38\n\tscanStart\x12\r.minirpc.Void\x1a\x12.minirpc.IntResult\"\x08\x88\xb5\x18\x03\x98\xb5\x18\x01\x12\x38\n\x07scanGet\x12\x12.minirpc.IntResult\x1a\x13.minirpc.ScanResult\"\x04\x88\xb5\x18\x04\x32\xb2\x01\n\x05Motor\x12\x39\n\x08setSpeed\x12\x13.minirpc.FloatValue\x1a\x12.minirpc.IntResult\"\x04\x88\xb5\x18\x05\x12\x34\n\x08getSpeed\x12\r.minirpc.Void\x1a\x13.minirpc.FloatValue\"\x04\x88\xb5\x18\x06\x12\x38\n\tcalibrate\x12\r.minirpc.Void\x1a\x12.minirpc.IntResult\"\x08\x88\xb5\x18\x07\x98\xb5\x18\x01:8\n\x0emrpc_method_id\x12\x1e.google.protobuf.MethodOptions\x18\xd1\x86\x03 \x01(\r:5\n\x0bmrpc_remote\x12\x1e.google.protobuf.MethodOptions\x18\xd2\x86\x03 \x01(\x08:4\n\nmrpc_async\x12\x1e.google.protobuf.MethodOptions\x18\xd3\x86\x03 \x01(\x08\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
@@ -27,7 +27,7 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _globals['_DEVICE'].methods_by_name['setLed']._options = None
   _globals['_DEVICE'].methods_by_name['setLed']._serialized_options = b'\210\265\030\002\220\265\030\001'
   _globals['_DEVICE'].methods_by_name['scanStart']._options = None
-  _globals['_DEVICE'].methods_by_name['scanStart']._serialized_options = b'\210\265\030\003'
+  _globals['_DEVICE'].methods_by_name['scanStart']._serialized_options = b'\210\265\030\003\230\265\030\001'
   _globals['_DEVICE'].methods_by_name['scanGet']._options = None
   _globals['_DEVICE'].methods_by_name['scanGet']._serialized_options = b'\210\265\030\004'
   _globals['_MOTOR'].methods_by_name['setSpeed']._options = None
@@ -35,7 +35,7 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _globals['_MOTOR'].methods_by_name['getSpeed']._options = None
   _globals['_MOTOR'].methods_by_name['getSpeed']._serialized_options = b'\210\265\030\006'
   _globals['_MOTOR'].methods_by_name['calibrate']._options = None
-  _globals['_MOTOR'].methods_by_name['calibrate']._serialized_options = b'\210\265\030\007'
+  _globals['_MOTOR'].methods_by_name['calibrate']._serialized_options = b'\210\265\030\007\230\265\030\001'
   _globals['_VOID']._serialized_start=60
   _globals['_VOID']._serialized_end=66
   _globals['_SETLEDREQ']._serialized_start=68
@@ -51,7 +51,7 @@ if _descriptor._USE_C_DESCRIPTORS == False:
   _globals['_STATUSFRAME']._serialized_start=274
   _globals['_STATUSFRAME']._serialized_end=330
   _globals['_DEVICE']._serialized_start=333
-  _globals['_DEVICE']._serialized_end=566
-  _globals['_MOTOR']._serialized_start=569
-  _globals['_MOTOR']._serialized_end=743
+  _globals['_DEVICE']._serialized_end=570
+  _globals['_MOTOR']._serialized_start=573
+  _globals['_MOTOR']._serialized_end=751
 # @@protoc_insertion_point(module_scope)

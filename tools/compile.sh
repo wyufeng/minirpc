@@ -20,7 +20,12 @@ gcc -std=c99 -O2 -Ithird_party/nanopb -c third_party/nanopb/pb_encode.c -o build
 gcc -std=c99 -O2 -Ithird_party/nanopb -c third_party/nanopb/pb_decode.c -o build/pb_decode.o
 
 NANOPB_OBJ="build/pb_common.o build/pb_encode.o build/pb_decode.o"
-CORE_SRC="src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c bench/esp32-c5/gen/mrpc_service.c build/gen/minirpc.pb.c"
+
+# 异步执行运行时：宏关闭时该文件不含任何代码（只有一行 typedef 兜底）。
+# 所有编译了 src/minirpc.c 的目标都必须带上它，否则链接会缺符号。
+ASYNC_SRC="src/minirpc_async.c"
+
+CORE_SRC="src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c bench/esp32-c5/gen/mrpc_service.c build/gen/minirpc.pb.c"
 
 echo "-- 编译 test_core --"
 gcc $OPT $INC -o build/test_core bench/esp32-c5/tests/test_core.c $CORE_SRC $NANOPB_OBJ
@@ -33,11 +38,11 @@ gcc $OPT $INC -o build/test_wire bench/esp32-c5/tests/test_wire.c build/gen/mini
 
 echo "-- 编译 test_runtime_safety（S-3 回归） --"
 gcc $OPT $INC -o build/test_runtime_safety tests/test_runtime_safety.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 test_struct_fit（S-3 配套编译期断言） --"
 gcc $OPT $INC -o build/test_struct_fit tests/test_struct_fit.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
     bench/esp32-c5/gen/mrpc_service.c build/gen/minirpc.pb.c $NANOPB_OBJ
 
 echo "-- 编译 test_negotiation（S-5 回归） --"
@@ -46,26 +51,51 @@ gcc $OPT $INC -o build/test_negotiation tests/test_negotiation.c \
 
 echo "-- 编译 test_forward_route（S-6 回归） --"
 gcc $OPT $INC -o build/test_forward_route tests/test_forward_route.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 test_layout_guard（S-4 回归） --"
 gcc $OPT $INC -o build/test_layout_guard tests/test_layout_guard.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 test_response_delivery（M-3 回归） --"
 gcc $OPT $INC -o build/test_response_delivery tests/test_response_delivery.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 frame_diff_harness（C↔Python 帧解析器差分） --"
 gcc $OPT $INC -o build/frame_diff_harness tests/frame_diff_harness.c src/minirpc_frame.c
 
 echo "-- 编译 test_client_c（客户端方向回归） --"
 gcc $OPT $INC -o build/test_client_c tests/test_client_c.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 endpoint_diff_harness（C↔Python 端点语义差分） --"
-gcc $OPT $INC -o build/endpoint_diff_harness tests/endpoint_diff_harness.c \
-    src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/endpoint_diff_harness tests/endpoint_diff_harness.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+# ---------------------------------------------------------------- 异步并行
+#
+# 异步能力用编译期宏 MRPC_ENABLE_ASYNC 控制：
+#   1 = 异步路径编入（本组用例全部用它）
+#   0 = 异步代码完全不编入（产物与今天等价，见 T15 / A2）
+#
+# 两个方向都要有门禁：开与关都得对。
+echo "-- 编译 test_async（并行调用异步化：设计契约 §9.2 T1–T15） --"
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_async tests/test_async.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+echo "-- 编译 test_async_macro_off（宏关闭时的行为与尺寸自检：T15 / A2） --"
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=0 -o build/test_async_macro_off tests/test_async_macro_off.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+# 宏开启后，既有回归用例的行为必须**完全不变**（A2 / A3）
+echo "-- 编译 test_client_c_async（宏开启下的客户端回归） --"
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_client_c_async tests/test_client_c.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+echo "-- 编译 test_response_delivery_async（宏开启下的响应投递回归） --"
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_response_delivery_async \
+    tests/test_response_delivery.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo
 echo "===== test_core ====="
@@ -95,6 +125,45 @@ echo "===== test_response_delivery（M-3 回归） ====="
 echo
 echo "===== test_client_c（客户端方向：调用 / req_id 唯一 / 超时 / LAYOUT） ====="
 ./build/test_client_c
+
+echo
+echo "===== 并行调用异步化（T1–T15：OSAL 注入 / 状态机 / 背压 / 超时 / 乱序） ====="
+./build/test_async
+
+echo
+echo "===== 并行调用异步化：宏关闭自检（T15 / A2） ====="
+./build/test_async_macro_off
+
+echo
+echo "===== 宏开启下的既有回归（A2 / A3：行为不得漂移） ====="
+./build/test_client_c_async
+./build/test_response_delivery_async
+
+# ---------------------------------------------------------------- T15 / A2 尺寸与符号
+#
+# 宏关闭时：端点上**没有** job 池字段，产物里也没有任何异步实现的符号。
+# 两条都是「宏可关闭、关闭时产物与今天等价」的可核查证据。
+echo
+echo "===== T15 / A2：宏关闭时的尺寸与符号检查 ====="
+ON_SIZE=$(./build/test_async | grep -o 'sizeof(mrpc_endpoint)=[0-9]*' | head -1 | cut -d= -f2)
+OFF_SIZE=$(./build/test_async_macro_off | grep -o 'sizeof(mrpc_endpoint)=[0-9]*' | head -1 | cut -d= -f2)
+JOB_SIZE=$(./build/test_async | grep -o 'sizeof(mrpc_async_job)=[0-9]*' | head -1 | cut -d= -f2)
+POOL_BYTES=$((4 * JOB_SIZE))
+DELTA=$((ON_SIZE - OFF_SIZE))
+echo "   宏开启 sizeof(mrpc_endpoint)=$ON_SIZE"
+echo "   宏关闭 sizeof(mrpc_endpoint)=$OFF_SIZE"
+echo "   job 池 sizeof(mrpc_async_job)=$JOB_SIZE × $POOL_BYTES（4 槽）"
+if [ "$DELTA" -ne "$POOL_BYTES" ]; then
+    echo "[FAIL] 宏关闭时端点里仍残留 $DELTA 字节（应为 0），job 池没有真正剔除" >&2
+    exit 1
+fi
+echo "   差值 $DELTA = job 池字节数 → 宏关闭时 job 池确实不编入"
+if nm build/test_async_macro_off | grep -q 'mrpc_async_'; then
+    echo "[FAIL] 宏关闭的产物里出现了异步实现的符号" >&2
+    nm build/test_async_macro_off | grep 'mrpc_async_' >&2
+    exit 1
+fi
+echo "   宏关闭的产物里没有任何 mrpc_async_* 符号"
 
 echo
 echo "===== test_wire（与 Python protobuf 逐字节比对） ====="
@@ -154,13 +223,14 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     echo "-- test_frame (ASAN) --"
     ./build/test_frame_asan
     gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_runtime_safety_asan \
-        tests/test_runtime_safety.c src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+        tests/test_runtime_safety.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c \
+        src/minirpc_link.c
     echo "-- test_runtime_safety (ASAN) --"
     ./build/test_runtime_safety_asan
     for t in test_negotiation test_forward_route test_layout_guard test_response_delivery; do
         case "$t" in
             test_negotiation) srcs="src/minirpc_link.c src/minirpc_frame.c" ;;
-            *) srcs="src/minirpc.c src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c" ;;
+            *) srcs="src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c" ;;
         esac
         gcc $OPT -g -fsanitize=address,undefined $INC -o "build/${t}_asan" "tests/${t}.c" $srcs
         echo "-- $t (ASAN) --"
@@ -172,14 +242,27 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     "$PYTHON_BIN" tests/test_frame_diff.py --harness "$ROOT/build/frame_diff_harness_asan"
 
     gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_client_c_asan \
-        tests/test_client_c.c src/minirpc.c src/minirpc_client.c src/minirpc_frame.c \
+        tests/test_client_c.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c \
         src/minirpc_link.c
     echo "-- test_client_c (ASAN) --"
     ./build/test_client_c_asan
 
-    gcc $OPT -g -fsanitize=address,undefined $INC -o build/endpoint_diff_harness_asan \
-        tests/endpoint_diff_harness.c src/minirpc.c src/minirpc_client.c src/minirpc_frame.c \
-        src/minirpc_link.c
+    # 异步路径有跨线程共享内存（job 缓冲），越界写必须被 ASAN 抓住
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
+        -o build/test_async_asan tests/test_async.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c \
+        src/minirpc_frame.c src/minirpc_link.c
+    echo "-- test_async (ASAN) --"
+    ./build/test_async_asan
+
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=0 \
+        -o build/test_async_macro_off_asan tests/test_async_macro_off.c src/minirpc.c $ASYNC_SRC \
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    echo "-- test_async_macro_off (ASAN) --"
+    ./build/test_async_macro_off_asan
+
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
+        -o build/endpoint_diff_harness_asan tests/endpoint_diff_harness.c src/minirpc.c $ASYNC_SRC \
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
     echo "-- 端点语义差分 (ASAN) --"
     "$PYTHON_BIN" tests/test_endpoint_diff.py --harness "$ROOT/build/endpoint_diff_harness_asan"
 else

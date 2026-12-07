@@ -31,6 +31,7 @@
 #define MID_WIDE 2u
 #define MID_DECODE_FAIL 3u
 #define MID_IMPL_FAIL 4u
+#define MID_ASYNC 5u
 #define MID_UNKNOWN 99u
 
 /* 测试用消息结构体（8 字节，无填充） */
@@ -99,28 +100,40 @@ const mrpc_method_entry mrpc_methods[] = {
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg), 0u, 0u,
         test_decode, test_encode,
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg),
-        echo_impl
+        echo_impl, 0u
     },
     {
         MID_WIDE, "T", "wide",
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg), 0u, 1u,
         test_decode, test_encode,
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg),
-        echo_impl
+        echo_impl, 0u
     },
     {
         MID_DECODE_FAIL, "T", "decodefail",
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg), 0u, 0u,
         fail_decode, test_encode,
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg),
-        echo_impl
+        echo_impl, 0u
     },
     {
         MID_IMPL_FAIL, "T", "implfail",
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg), 0u, 0u,
         test_decode, test_encode,
         (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg),
-        fail_impl
+        fail_impl, 0u
+    },
+    {
+        /*
+         * 允许异步执行的方法（async_capable = 1）：
+         * 启用 MRPC_ENABLE_ASYNC 且端点注入了 OSAL 时走异步路径，
+         * 否则同步执行 —— 两种路径的响应帧必须逐字节相同（设计契约 决策三）。
+         */
+        MID_ASYNC, "T", "async",
+        (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg), 0u, 0u,
+        test_decode, test_encode,
+        (uint16_t)sizeof(test_msg), (uint16_t)sizeof(test_msg),
+        echo_impl, 1u
     },
 };
 
@@ -342,6 +355,66 @@ static const mrpc_link_ops HARNESS_OPS = {
     NULL
 };
 
+/* ------------------------------------------------------------ 假 OSAL */
+
+/*
+ * 假 OSAL（设计契约 §9.1）：post 把任务塞进 FIFO，测试手动 drain。
+ *
+ * 于是异步路径的测试是**单线程、确定性**的：不需要真线程、不需要 sleep。
+ */
+typedef struct {
+    void (*fns[16])(void *);
+    void *args[16];
+    int head, tail;
+    int post_count;
+    int post_fail;
+} fake_osal;
+
+static int fake_post(void *user, void (*fn)(void *), void *arg)
+{
+    fake_osal *fo = (fake_osal *)user;
+
+    if (fo->post_fail) {
+        return MRPC_ERR_NO_SPACE;
+    }
+    if (fo->tail - fo->head >= (int)(sizeof(fo->fns) / sizeof(fo->fns[0]))) {
+        return MRPC_ERR_NO_SPACE;
+    }
+    fo->fns[fo->tail] = fn;
+    fo->args[fo->tail] = arg;
+    fo->tail++;
+    fo->post_count++;
+    return MRPC_OK;
+}
+
+static void fake_lock(void *user)
+{
+    (void)user;
+}
+
+static void fake_unlock(void *user)
+{
+    (void)user;
+}
+
+static const mrpc_osal_ops FAKE_OSAL = {
+    fake_post,
+    fake_lock,
+    fake_unlock
+};
+
+static int fake_osal_drain(fake_osal *fo)
+{
+    int n = 0;
+
+    while (fo->head < fo->tail) {
+        fo->fns[fo->head](fo->args[fo->head]);
+        fo->head++;
+        n++;
+    }
+    return n;
+}
+
 /* ------------------------------------------------------------ 场景脚手架 */
 
 typedef struct {
@@ -353,6 +426,7 @@ typedef struct {
     test_link_t server_side;
     pipe_t client_to_server;
     pipe_t server_to_client;
+    fake_osal fo;
 } fixture;
 
 static void fixture_setup(fixture *f)
@@ -369,6 +443,13 @@ static void fixture_setup(fixture *f)
 
     mrpc_endpoint_init_client(&f->client, "client", &f->client_link, &HARNESS_OPS, &CLIENT_CODEC);
     mrpc_endpoint_init(&f->server, "server", &f->server_link, &HARNESS_OPS);
+
+    /*
+     * 服务端注入 OSAL：标记了 async_capable 的方法走异步路径，
+     * 其余方法仍走同步路径（行为与今天完全一致）。
+     */
+    mrpc_endpoint_set_osal(&f->server, &FAKE_OSAL);
+    mrpc_endpoint_set_osal_user(&f->server, &f->fo);
 }
 
 static test_msg make_args(uint32_t value)
@@ -507,6 +588,43 @@ static void case_timeout(void)
     printf("end\n");
 }
 
+/*
+ * 异步路径：服务端收到 async_capable 的方法后投递到 OSAL，
+ * 响应在**后续**某轮 poll 才发出。
+ *
+ * 事件序列必须与 Python 侧（同步实现）逐条一致：
+ * 唯一允许的差异是响应的**到达时刻**，不是内容与顺序。
+ */
+static void case_async(void)
+{
+    fixture f;
+    fixture_setup(&f);
+    printf("case async\n");
+
+    test_msg args = make_args(0x0A0B0C0D);
+    uint16_t rid = 0;
+    mrpc_call_async(&f.client, MID_ASYNC, &args, harness_cb, NULL, 1000u, &rid);
+
+    mrpc_endpoint_poll(&f.server, NULL); /* 服务端收下请求 → 投递异步 job，本轮不回响应 */
+    fake_osal_drain(&f.fo);              /* 执行 worker（单线程假 OSAL） */
+    mrpc_endpoint_poll(&f.server, NULL); /* 扫 job 池 → 回响应 */
+    mrpc_endpoint_poll(&f.client, NULL); /* 客户端收响应 → 回调 */
+
+#if MRPC_ENABLE_ASYNC
+    /*
+     * 自检：这一场景必须**真的**走异步路径。
+     * 否则「C 侧异步 vs Python 侧同步」的对拍就退化成了同步对同步，
+     * 什么也没验证（差分测试的退出码非 0 → 门禁失败）。
+     */
+    if (f.fo.post_count != 1) {
+        fprintf(stderr, "harness: async 场景没有走异步路径（post_count=%d）\n", f.fo.post_count);
+        exit(3);
+    }
+#endif
+
+    printf("end\n");
+}
+
 /* ------------------------------------------------------------ 差分场景入口 */
 
 static void run_diff_cases(void)
@@ -517,6 +635,7 @@ static void run_diff_cases(void)
     case_impl_fail();
     case_req_mismatch();
     case_timeout();
+    case_async();
 }
 
 /* ------------------------------------------------------------ 管道模式 */

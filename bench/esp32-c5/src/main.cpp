@@ -180,6 +180,34 @@ static uint8_t g_led_on = 0u;
 static uint32_t g_led_brightness = 0u;
 static float g_motor_speed = 0.0f;
 
+/*
+ * 业务状态的互斥量。
+ *
+ * 并行调用异步化之后，**同一方法的多个实例可能并发进入 impl**
+ * （并发度由异步 job 池容量与 OSAL worker 数量决定），
+ * 因此共享状态必须自己加保护 —— 框架不感知资源，也不替用户加锁。
+ *
+ * 详见 docs/并行调用异步化设计.md §7.2。
+ *
+ * 注：g_ch.mutex 是共享内存链路用的，不能拿来保护业务状态
+ *     （链路临界区里绝不能做耗时业务，否则会拖垮收发）。
+ */
+static SemaphoreHandle_t g_state_mutex = NULL;
+
+static void state_lock(void)
+{
+    if (g_state_mutex != NULL) {
+        xSemaphoreTake(g_state_mutex, portMAX_DELAY);
+    }
+}
+
+static void state_unlock(void)
+{
+    if (g_state_mutex != NULL) {
+        xSemaphoreGive(g_state_mutex);
+    }
+}
+
 int mrpc_impl_Device_getInfo(minirpc_DeviceInfo *result)
 {
     result->model = 0xC50001u;
@@ -191,14 +219,22 @@ int mrpc_impl_Device_getInfo(minirpc_DeviceInfo *result)
 
 int mrpc_impl_Device_setLed(const minirpc_SetLedReq *args, minirpc_IntResult *result)
 {
+    /* 共享全局量 → 必须加保护（异步化后可能并发进入） */
+    state_lock();
     g_led_on = args->on ? 1u : 0u;
     g_led_brightness = args->brightness;
+    state_unlock();
+
     result->code = (int32_t)g_led_brightness;
     return MRPC_OK;
 }
 
 int mrpc_impl_Device_scanStart(minirpc_IntResult *result)
 {
+    /*
+     * 耗时方法（IDL 里标了 mrpc_async）：impl 必须线程安全。
+     * 本实现不碰任何共享状态，因此天然线程安全。
+     */
     result->code = 0;
     return MRPC_OK;
 }
@@ -212,19 +248,29 @@ int mrpc_impl_Device_scanGet(const minirpc_IntResult *args, minirpc_ScanResult *
 
 int mrpc_impl_Motor_setSpeed(const minirpc_FloatValue *args, minirpc_IntResult *result)
 {
+    /* 共享全局量 → 必须加保护（异步化后可能并发进入） */
+    state_lock();
     g_motor_speed = args->value;
+    state_unlock();
+
     result->code = 0;
     return MRPC_OK;
 }
 
 int mrpc_impl_Motor_getSpeed(minirpc_FloatValue *result)
 {
+    state_lock();
     result->value = g_motor_speed;
+    state_unlock();
     return MRPC_OK;
 }
 
 int mrpc_impl_Motor_calibrate(minirpc_IntResult *result)
 {
+    /*
+     * 耗时方法（IDL 里标了 mrpc_async）：impl 必须线程安全。
+     * 本实现不碰任何共享状态，因此天然线程安全。
+     */
     result->code = 0;
     return MRPC_OK;
 }
@@ -843,6 +889,9 @@ void setup()
     g_q_req = xQueueCreate(1, sizeof(uint32_t));
     g_q_rsp = xQueueCreate(1, sizeof(uint32_t));
 
+    /* 业务状态互斥量（异步化后 impl 可能并发进入） */
+    g_state_mutex = xSemaphoreCreateMutex();
+
     g_link_client.base.user = &g_link_client;
     g_link_client.ch = &g_ch;
     g_link_client.dir = 0u;
@@ -851,7 +900,7 @@ void setup()
     g_link_server.ch = &g_ch;
     g_link_server.dir = 1u;
 
-    if (g_ch.mutex == NULL || g_q_req == NULL || g_q_rsp == NULL) {
+    if (g_ch.mutex == NULL || g_q_req == NULL || g_q_rsp == NULL || g_state_mutex == NULL) {
         bench_print("!! 初始化失败\n");
         return;
     }
