@@ -5,12 +5,12 @@ minirpc 代码生成器（descriptor 驱动）
 
 数据流
 ------------------------------------------------------------------
-    idl/minirpc.proto
+    bench/esp32-c5/idl/minirpc.proto
         │
         ├─ protoc --descriptor_set_out ─▶ build/minirpc.desc ──┐
         │                                                       │
         ├─ protoc --nanopb_out ─▶ build/gen/minirpc.pb.{h,c}    │  本脚本
-        │        （nanopb 静态分配约束来自 idl/minirpc.options）  │
+        │        （nanopb 静态分配约束来自同目录 minirpc.options）│
         │                                                       ▼
         └─ protoc --python_out ─▶ python/minirpc/minirpc_pb2.py
                                                     gen/mrpc_service.{h,c}
@@ -23,6 +23,7 @@ FileDescriptorSet，方法号与实现归属从自定义 option 里读：
     option (minirpc.mrpc_remote) = true;   → 该方法在远端实现
 
 nanopb 的 max_size / max_count 约束放在 idl/minirpc.options 里
+（idl 目录随 C5 实测工程走，见 bench/esp32-c5/idl/）
 （而不是 .proto 内联注解），好处是 .proto 不必 import "nanopb.proto"，
 Python 侧生成的 minirpc_pb2.py 因此零 nanopb 依赖。
 """
@@ -42,7 +43,8 @@ from google.protobuf import descriptor_pb2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-PROTO_DIR = os.path.join(ROOT, "idl")
+# IDL 随 C5 实测工程一起存放（C 侧实测用的接口定义）
+PROTO_DIR = os.path.join(ROOT, "bench", "esp32-c5", "idl")
 PROTO_FILE = "minirpc.proto"
 OPTIONS_FILE = "minirpc.options"
 
@@ -335,7 +337,7 @@ def c_type_of(model: Model, full_name: str) -> str:
 def gen_service_h(model: Model) -> str:
     L: List[str] = []
     L.append("/* 本文件由 tools/gen.py 自动生成，请勿手工修改 */")
-    L.append("/* 数据源：idl/minirpc.proto + idl/minirpc.options */")
+    L.append("/* 数据源：bench/esp32-c5/idl/minirpc.proto + bench/esp32-c5/idl/minirpc.options */")
     L.append("#ifndef MRPC_SERVICE_H")
     L.append("#define MRPC_SERVICE_H")
     L.append("")
@@ -517,7 +519,7 @@ def gen_py_types(model: Model) -> str:
     L.append("minirpc 生成的类型与打包函数（Python 侧）")
     L.append("")
     L.append("本文件由 tools/gen.py 自动生成，请勿手工修改。")
-    L.append("与 C 侧 gen/mrpc_service.h 使用同一份 idl/minirpc.proto，")
+    L.append("与 C 侧 gen/mrpc_service.h 使用同一份 bench/esp32-c5/idl/minirpc.proto，")
     L.append("线格式为 protobuf（nanopb WIRE），两端逐字节一致。")
     L.append('"""')
     L.append("")

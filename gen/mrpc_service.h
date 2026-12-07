@@ -1,5 +1,5 @@
 /* 本文件由 tools/gen.py 自动生成，请勿手工修改 */
-/* 数据源：idl/minirpc.proto + idl/minirpc.options */
+/* 数据源：bench/esp32-c5/idl/minirpc.proto + bench/esp32-c5/idl/minirpc.options */
 #ifndef MRPC_SERVICE_H
 #define MRPC_SERVICE_H
 

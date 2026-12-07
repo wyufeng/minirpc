@@ -35,13 +35,15 @@
 minirpc/
 ├── include/            # 公开头文件（minirpc.h / minirpc_frame.h / minirpc_link.h / minirpc_err.h）
 ├── src/                # 运行时实现：核心分发、帧格式、链路
-├── idl/                # IDL 唯一来源
-│   ├── minirpc.proto     #   消息与服务定义（protobuf 自定义 option 分配 method_id）
-│   └── minirpc.options   #   nanopb 静态分配约束（max_size / max_count）
 ├── gen/                # 生成产物：C 方法表与类型化适配层（由 tools/gen.py 产出）
 ├── python/minirpc/     # Python 客户端 + protobuf 绑定 + 生成的类型打包函数
 ├── tests/              # C / Python 测试与跨语言黄金向量
 ├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
+│   ├── idl/              #   IDL 唯一来源（C 侧实测用的接口定义）
+│   │   ├── minirpc.proto     #     消息与服务定义（protobuf 自定义 option 分配 method_id）
+│   │   └── minirpc.options   #     nanopb 静态分配约束（max_size / max_count）
+│   ├── src/                #   基准与双任务端到端主程序
+│   └── scripts/            #   pre_build.py（编译前代码生成）/ capture.py（串口采集）
 ├── third_party/nanopb/ # vendored nanopb 0.4.9.3 运行时（含生成器）
 ├── tools/              # build.sh / compile.sh / gen.py
 └── docs/               # 架构设计与各阶段决策记录
@@ -75,7 +77,7 @@ bash tools/build.sh --gen    # 只跑代码生成
 ### 3. 定义接口
 
 ```proto
-// idl/minirpc.proto
+// bench/esp32-c5/idl/minirpc.proto
 syntax = "proto3";
 package minirpc;
 import "google/protobuf/descriptor.proto";
@@ -87,7 +89,7 @@ extend google.protobuf.MethodOptions {
 
 message DeviceInfo {
   uint32 model = 1;
-  string name  = 2;      // 约束见 idl/minirpc.options
+  string name  = 2;      // 约束见 bench/esp32-c5/idl/minirpc.options
   float  temp  = 3;
 }
 
@@ -99,7 +101,7 @@ service Device {
 ```
 
 ```ini
-# idl/minirpc.options —— nanopb 静态分配约束的唯一权威来源
+# bench/esp32-c5/idl/minirpc.options —— nanopb 静态分配约束的唯一权威来源
 minirpc.DeviceInfo.name   max_size:32
 ```
 

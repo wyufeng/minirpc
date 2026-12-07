@@ -68,7 +68,7 @@ def generate_code():
         env.Exit(1)
         return
 
-    idl = os.path.join(ROOT, "idl")
+    idl = os.path.join(env["PROJECT_DIR"], "idl")
     out_dir = os.path.join(ROOT, "build", "gen")
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)

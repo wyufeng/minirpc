@@ -18,6 +18,9 @@ cd "$ROOT"
 
 VENV="tools/.venv-gen"
 
+# IDL 目录随 C5 实测工程存放
+IDL="bench/esp32-c5/idl"
+
 # ---------------------------------------------------------------- 工具链定位
 if [ -x "$VENV/Scripts/python.exe" ]; then
     PY="$VENV/Scripts/python.exe"
@@ -34,17 +37,17 @@ fi
 
 echo "== 1/4 生成 nanopb C 绑定 =="
 mkdir -p build/gen
-"$PROTOC" -I idl \
+"$PROTOC" -I "$IDL" \
     --plugin=protoc-gen-nanopb="$NANOPB_PLUGIN" \
-    --nanopb_out=build/gen --nanopb_opt=-Iidl \
-    idl/minirpc.proto
+    --nanopb_out=build/gen --nanopb_opt=-I"$IDL" \
+    "$IDL/minirpc.proto"
 
 echo "== 2/4 导出 descriptor 集合 =="
 mkdir -p build
-"$PROTOC" -I idl --descriptor_set_out=build/minirpc.desc --include_imports idl/minirpc.proto
+"$PROTOC" -I "$IDL" --descriptor_set_out=build/minirpc.desc --include_imports "$IDL/minirpc.proto"
 
 echo "== 3/4 生成 Python protobuf 绑定 =="
-"$PROTOC" -I idl --python_out=python/minirpc idl/minirpc.proto
+"$PROTOC" -I "$IDL" --python_out=python/minirpc "$IDL/minirpc.proto"
 
 echo "== 4/4 生成方法表与 Python 客户端 =="
 "$PY" tools/gen.py
