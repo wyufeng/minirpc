@@ -3,8 +3,9 @@
 #
 #   1. protoc + nanopb 插件 → build/gen/minirpc.pb.{h,c}
 #   2. protoc → build/minirpc.desc（descriptor 集合）
-#   3. protoc → python/minirpc/minirpc_pb2.py
-#   4. tools/gen.py → gen/mrpc_service.{h,c} + python/minirpc/mrpc_types.py
+#   3. protoc → bench/esp32-c5/gen/python/minirpc_gen/minirpc_pb2.py
+#   4. tools/gen.py → bench/esp32-c5/gen/mrpc_service.{h,c}
+#                   + bench/esp32-c5/gen/python/minirpc_gen/mrpc_types.py
 #   5. 编译 C 测试并运行（优先本机 gcc；没有则走 WSL）
 #
 # 用法：
@@ -20,6 +21,9 @@ VENV="tools/.venv-gen"
 
 # IDL 目录随 C5 实测工程存放
 IDL="bench/esp32-c5/idl"
+
+# Python 生成产物也随 IDL 走（C5 工程内的独立包，不进框架本体）
+PY_GEN="bench/esp32-c5/gen/python/minirpc_gen"
 
 # ---------------------------------------------------------------- 工具链定位
 if [ -x "$VENV/Scripts/python.exe" ]; then
@@ -47,13 +51,14 @@ mkdir -p build
 "$PROTOC" -I "$IDL" --descriptor_set_out=build/minirpc.desc --include_imports "$IDL/minirpc.proto"
 
 echo "== 3/4 生成 Python protobuf 绑定 =="
-"$PROTOC" -I "$IDL" --python_out=python/minirpc "$IDL/minirpc.proto"
+mkdir -p "$PY_GEN"
+"$PROTOC" -I "$IDL" --python_out="$PY_GEN" "$IDL/minirpc.proto"
 
 echo "== 4/4 生成方法表与 Python 客户端 =="
 "$PY" tools/gen.py
 
 echo "== 生成 WIRE 黄金向量 =="
-"$PY" tests/gen_wire_vectors.py
+"$PY" bench/esp32-c5/tests/gen_wire_vectors.py
 
 if [ "${1:-}" = "--gen" ]; then
     echo "== 只生成代码，已跳过编译 =="
@@ -80,4 +85,4 @@ fi
 # ---------------------------------------------------------------- Python 侧测试
 echo
 echo "== 运行 Python 端到端测试 =="
-"$PY" tests/test_client.py
+"$PY" bench/esp32-c5/tests/test_client.py

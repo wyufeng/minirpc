@@ -144,7 +144,7 @@ int mrpc_forward_expire(mrpc_forward_table *t, uint32_t now_ms);
 /* ------------------------------------------------------------ 服务端 */
 
 /*
- * 方法处理表。由代码生成器产出（gen/mrpc_service.h）。
+ * 方法处理表。由代码生成器产出（见 bench/esp32-c5/gen/mrpc_service.h）。
  * 本层通过函数指针间接调用，避免核心层依赖生成代码。
  */
 typedef struct {

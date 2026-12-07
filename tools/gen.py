@@ -12,9 +12,9 @@ minirpc 代码生成器（descriptor 驱动）
         ├─ protoc --nanopb_out ─▶ build/gen/minirpc.pb.{h,c}    │  本脚本
         │        （nanopb 静态分配约束来自同目录 minirpc.options）│
         │                                                       ▼
-        └─ protoc --python_out ─▶ python/minirpc/minirpc_pb2.py
-                                                    gen/mrpc_service.{h,c}
-                                                    python/minirpc/mrpc_types.py
+        └─ protoc --python_out ─▶ bench/esp32-c5/gen/python/minirpc_gen/minirpc_pb2.py
+                                                    bench/esp32-c5/gen/mrpc_service.{h,c}
+                                                    bench/esp32-c5/gen/python/minirpc_gen/mrpc_types.py
 
 本脚本**不再解析任何自研 IDL**。唯一的事实来源是 protoc 产出的
 FileDescriptorSet，方法号与实现归属从自定义 option 里读：
@@ -51,9 +51,13 @@ OPTIONS_FILE = "minirpc.options"
 DESC_PATH = os.path.join(ROOT, "build", "minirpc.desc")
 NANOPB_HEADER = "minirpc.pb.h"  # nanopb 产物，构建时以 -I build/gen 加入搜索路径
 
-GEN_DIR = os.path.join(ROOT, "gen")
-PY_PKG_DIR = os.path.join(ROOT, "python", "minirpc")
-PB2_PATH = os.path.join(PY_PKG_DIR, "minirpc_pb2.py")
+# C 侧桩函数（方法表 + 编解码包装 + 调用适配）随 IDL 一起放在 C5 实测工程下
+GEN_DIR = os.path.join(ROOT, "bench", "esp32-c5", "gen")
+
+# Python 侧生成产物同样随 IDL 走：作为独立包 minirpc_gen 放在 gen/python/ 下。
+# 框架本体（python/minirpc）不认识这份 IDL，只通过 ServiceCodec 接口与它交互。
+PY_GEN_PKG = os.path.join(ROOT, "bench", "esp32-c5", "gen", "python", "minirpc_gen")
+PB2_PATH = os.path.join(PY_GEN_PKG, "minirpc_pb2.py")
 
 # ---------------------------------------------------------------- 类型映射
 
@@ -513,19 +517,56 @@ def layout_hash(model: Model) -> int:
 # ---------------------------------------------------------------- Python 代码生成
 
 
+def gen_py_pkg_init(model: Model) -> str:
+    """生成 minirpc_gen 包的 __init__.py（把常用符号提升到包级）。"""
+    return (
+        '"""\n'
+        "minirpc 生成包（C5 实测工程专用）\n"
+        "\n"
+        "本包由 tools/gen.py 自动生成，内容来自\n"
+        "bench/esp32-c5/idl/minirpc.proto。\n"
+        "\n"
+        "它属于**测试工程**而不是框架本体：框架通过\n"
+        "minirpc.codec.ServiceCodec 接口与它交互，双方不互相 import。\n"
+        '"""\n'
+        "\n"
+        "from . import mrpc_types\n"
+        "from .mrpc_types import (  # noqa: F401\n"
+        "    LAYOUT_HASH,\n"
+        "    METHODS,\n"
+        "    METHOD_IDS,\n"
+        "    Codec,\n"
+        "    codec,\n"
+        ")\n"
+        "\n"
+        '__all__ = [\n'
+        '    "LAYOUT_HASH",\n'
+        '    "METHODS",\n'
+        '    "METHOD_IDS",\n'
+        '    "Codec",\n'
+        '    "codec",\n'
+        '    "mrpc_types",\n'
+        "]\n"
+    )
+
+
 def gen_py_types(model: Model) -> str:
     L: List[str] = []
     L.append('"""')
     L.append("minirpc 生成的类型与打包函数（Python 侧）")
     L.append("")
     L.append("本文件由 tools/gen.py 自动生成，请勿手工修改。")
-    L.append("与 C 侧 gen/mrpc_service.h 使用同一份 bench/esp32-c5/idl/minirpc.proto，")
+    L.append("与 C 侧 bench/esp32-c5/gen/mrpc_service.h 使用同一份 "
+             "bench/esp32-c5/idl/minirpc.proto，")
     L.append("线格式为 protobuf（nanopb WIRE），两端逐字节一致。")
+    L.append("")
+    L.append("本模块属于 C5 实测工程，不属于框架本体。框架通过")
+    L.append("minirpc.codec.ServiceCodec 接口与它交互，框架不 import 本模块。")
     L.append('"""')
     L.append("")
     L.append("from __future__ import annotations")
     L.append("")
-    L.append("from typing import Any, Dict")
+    L.append("from typing import Any, Dict, Mapping")
     L.append("")
     L.append("from . import minirpc_pb2 as pb")
     L.append("")
@@ -596,6 +637,36 @@ def gen_py_types(model: Model) -> str:
     L.append("")
     L.append("# 布局哈希（与 C 侧 MRPC_LAYOUT_HASH 同源，用于上位机自检）")
     L.append(f"LAYOUT_HASH = 0x{layout_hash(model):08X}")
+    L.append("")
+    L.append("")
+    L.append("# ---------------------------------------------------------------- 框架适配")
+    L.append("")
+    L.append("# Codec 实现框架侧的 minirpc.codec.ServiceCodec 接口（duck typing，")
+    L.append("# 生成代码不 import 框架，避免框架与本份 IDL 产生循环依赖）。")
+    L.append("class Codec:")
+    L.append('    """把本模块的方法表与打包函数适配成框架可用的 ServiceCodec。"""')
+    L.append("")
+    L.append("    method_ids = METHOD_IDS")
+    L.append("")
+    L.append("    def pack_args(self, method: str, args: Mapping[str, Any]) -> bytes:")
+    L.append('        """方法名 + 关键字参数 → 请求负载字节。"""')
+    L.append("        svc, name = method.split('.', 1)")
+    L.append('        fn = globals().get(f"pack_args_{svc}_{name}")')
+    L.append("        if fn is None:")
+    L.append('            raise KeyError(f"未找到参数打包函数: {method}")')
+    L.append("        return fn(**args)")
+    L.append("")
+    L.append("    def unpack_ret(self, method: str, data: bytes) -> Any:")
+    L.append('        """响应负载字节 → 返回值对象。"""')
+    L.append("        svc, name = method.split('.', 1)")
+    L.append('        fn = globals().get(f"unpack_ret_{svc}_{name}")')
+    L.append("        if fn is None:")
+    L.append('            raise KeyError(f"未找到返回值解包函数: {method}")')
+    L.append("        return fn(data)")
+    L.append("")
+    L.append("")
+    L.append("#: 模块级单例，直接传给 minirpc.client.RpcClient(link, codec)")
+    L.append("codec = Codec()")
     return "\n".join(L) + "\n"
 
 
@@ -628,7 +699,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     outputs = [
         (os.path.join(GEN_DIR, "mrpc_service.h"), gen_service_h(model)),
         (os.path.join(GEN_DIR, "mrpc_service.c"), gen_service_c(model)),
-        (os.path.join(PY_PKG_DIR, "mrpc_types.py"), gen_py_types(model)),
+        (os.path.join(PY_GEN_PKG, "mrpc_types.py"), gen_py_types(model)),
+        (os.path.join(PY_GEN_PKG, "__init__.py"), gen_py_pkg_init(model)),
     ]
     for path, content in outputs:
         changed = write_if_changed(path, content)

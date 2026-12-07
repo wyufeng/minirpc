@@ -117,7 +117,7 @@ typedef struct {
  *
  * local_layout_hash 传本端布局哈希。**传 0 不会替换成生成器默认值**，
  * 核心层不依赖生成代码，0 就是 0 → 与对端哈希必然不一致 → layout_ok=0 → 只走 WIRE。
- * 要启用 LAYOUT 请显式传 MRPC_LAYOUT_HASH（见 gen/mrpc_service.h）。
+ * 要启用 LAYOUT 请显式传 MRPC_LAYOUT_HASH（见 bench/esp32-c5/gen/mrpc_service.h）。
  */
 void mrpc_negotiation_init(mrpc_negotiation *neg, uint32_t local_layout_hash);
 

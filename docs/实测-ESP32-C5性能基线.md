@@ -16,7 +16,7 @@
 | 项 | 值 |
 |---|---|
 | 芯片 | ESP32-C5-DevKitC-1，单核 RISC-V，240 MHz，320 KB RAM |
-| 框架 | minirpc 本仓库（`src/` + `gen/` + vendored nanopb 0.4.9.3） |
+| 框架 | minirpc 本仓库（`src/` + `bench/esp32-c5/gen/` + vendored nanopb 0.4.9.3） |
 | 工程 | `bench/esp32-c5/`（PlatformIO，espressif32@9.0.0，arduino core 4.4.0） |
 | 原始数据 | `bench/esp32-c5/results/2026-12-07-c5-bench.txt`（218 行，多轮采集） |
 

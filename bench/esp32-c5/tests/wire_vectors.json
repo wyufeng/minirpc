@@ -1,6 +1,6 @@
 {
-  "generator": "tests/gen_wire_vectors.py",
-  "note": "Python protobuf 运行时产出的线格式黄金向量，供 tests/test_wire.c 用 nanopb 解码+重编码逐字节复核",
+  "generator": "bench/esp32-c5/tests/gen_wire_vectors.py",
+  "note": "Python protobuf 运行时产出的线格式黄金向量，供 bench/esp32-c5/tests/test_wire.c 用 nanopb 解码+重编码逐字节复核",
   "vectors": [
     {
       "name": "DeviceInfo/normal",

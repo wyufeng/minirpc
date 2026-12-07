@@ -35,19 +35,28 @@
 minirpc/
 ├── include/            # 公开头文件（minirpc.h / minirpc_frame.h / minirpc_link.h / minirpc_err.h）
 ├── src/                # 运行时实现：核心分发、帧格式、链路
-├── gen/                # 生成产物：C 方法表与类型化适配层（由 tools/gen.py 产出）
-├── python/minirpc/     # Python 客户端 + protobuf 绑定 + 生成的类型打包函数
-├── tests/              # C / Python 测试与跨语言黄金向量
+├── python/minirpc/     # Python 客户端运行时（帧格式 + 客户端 + ServiceCodec 接口）
+├── tests/              # 与 IDL 无关的框架测试（C / Python 帧格式一致性）
 ├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
-│   ├── idl/              #   IDL 唯一来源（C 侧实测用的接口定义）
+│   ├── idl/                #   IDL 唯一来源（C 侧实测用的接口定义）
 │   │   ├── minirpc.proto     #     消息与服务定义（protobuf 自定义 option 分配 method_id）
 │   │   └── minirpc.options   #     nanopb 静态分配约束（max_size / max_count）
+│   ├── gen/                #   生成产物（由 tools/gen.py 与 protoc 产出）
+│   │   ├── mrpc_service.{h,c}   #     C 方法表与类型化适配层
+│   │   └── python/minirpc_gen/  #     Python protobuf 绑定 + 类型打包函数 + Codec 适配器
+│   ├── bench/              #   编解码基准核心（平台无关）
+│   ├── tests/              #   依赖 IDL 的测试（核心运行时 / WIRE 一致性 / Python 端到端）
 │   ├── src/                #   基准与双任务端到端主程序
 │   └── scripts/            #   pre_build.py（编译前代码生成）/ capture.py（串口采集）
 ├── third_party/nanopb/ # vendored nanopb 0.4.9.3 运行时（含生成器）
 ├── tools/              # build.sh / compile.sh / gen.py
 └── docs/               # 架构设计与各阶段决策记录
 ```
+
+**框架与测试工程的分界**：仓库根目录的 `include/` `src/` `python/minirpc/` `tools/`
+是框架本体，**不包含任何 IDL 痕迹**。IDL 与其一切派生产物（ nanopb 绑定、C 方法表、
+Python 类型函数）都随实测工程放在 `bench/esp32-c5/` 下。两侧通过
+`minirpc.codec.ServiceCodec` 接口交互，框架不 import 生成代码，生成代码也不 import 框架。
 
 ---
 
@@ -228,12 +237,15 @@ pip install pyserial && python scripts/capture.py COM6 results/out.txt 25
 
 | 测试 | 内容 |
 |---|---|
-| `tests/test_core.c` | 核心运行时：req_id 分配、转发表、本地分发、未知方法、转发流、编码选择、握手与 LAYOUT 直投 |
-| `tests/test_frame.c` | 帧格式层 C / Python 字节一致性（268 项） |
-| `tests/test_wire.c` | **C(nanopb) 与 Python(protobuf) 逐字节一致**（71 项）+ 畸形输入拒绝 |
-| `tests/test_client.py` | Python 客户端端到端：调用、编解码、错误响应、超时、oneway（16 项） |
-| `tests/bench_codec.c` | 编解码基准核心（平台无关），由 `bench/esp32-c5/` 驱动 |
+| `tests/test_frame.c` | 帧格式层 C / Python 字节一致性（268 项）——不依赖 IDL |
+| `bench/esp32-c5/tests/test_core.c` | 核心运行时：req_id 分配、转发表、本地分发、未知方法、转发流、编码选择、握手与 LAYOUT 直投 |
+| `bench/esp32-c5/tests/test_wire.c` | **C(nanopb) 与 Python(protobuf) 逐字节一致**（71 项）+ 畸形输入拒绝 |
+| `bench/esp32-c5/tests/test_client.py` | Python 客户端端到端：调用、编解码、错误响应、超时、oneway（16 项） |
+| `bench/esp32-c5/bench/bench_codec.c` | 编解码基准核心（平台无关），由 `bench/esp32-c5/src/main.cpp` 驱动 |
 | `bench/esp32-c5/` | ESP32-C5 芯片实测工程（PlatformIO）：微基准 + 双任务端到端 + 共享内存链路 |
+
+> 依赖 IDL 的测试放在 `bench/esp32-c5/tests/`，框架自带的测试放 `tests/`。
+> 分界依据是「是否需要 IDL 派生的代码」，而不是「是不是测试」。
 
 `test_wire` 的核心做法：Python 侧用 protobuf 运行时产出黄金向量，
 C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python 的字节**逐字节相同**。

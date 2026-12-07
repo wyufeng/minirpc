@@ -5,15 +5,17 @@ minirpc 在 PlatformIO 下的集成（PRE 型 extra_script）
 ----
 1. 编译前自动跑代码生成，保证从零 clone 也能编译：
        protoc + nanopb  → build/gen/minirpc.pb.{h,c}
-       tools/gen.py    → gen/mrpc_service.{h,c}
-   代码生成不在仓库里（build/ 被 .gitignore 忽略，gen/ 虽入库但会随 .proto 变），
-   所以每次构建都重新生成，避免"改了 proto 忘了重生成"这类静默不一致。
+       tools/gen.py    → bench/esp32-c5/gen/mrpc_service.{h,c}
+   代码生成不在仓库里（build/ 被 .gitignore 忽略；bench/esp32-c5/gen/ 虽入库
+   但会随 .proto 变），所以每次构建都重新生成，避免"改了 proto 忘了重生成"
+   这类静默不一致。
 
 2. 把 minirpc 的 C 源码编进目标工程：
-       src/*.c            核心运行时
-       gen/*.c            方法表（代码生成产物）
-       build/gen/*.c      nanopb 绑定
-       third_party/nanopb/*.c  nanopb 运行时
+       src/*.c                    核心运行时
+       bench/esp32-c5/gen/*.c     方法表（代码生成产物）
+       build/gen/*.c              nanopb 绑定
+       bench/esp32-c5/bench/*.c   编解码基准核心（平台无关）
+       third_party/nanopb/*.c     nanopb 运行时
    不用 library.json + lib_extra_dirs 的原因：
    - Windows 无符号链接权限（WinError 1314），symlink:// 不可用；
    - PlatformIO 的库依赖发现机制会把整个仓库当库扫描，边界不清晰。
@@ -52,7 +54,7 @@ def _windows_exe(stem):
 
 
 def generate_code():
-    """protoc + nanopb → build/gen，gen.py → gen/。"""
+    """protoc + nanopb → build/gen，gen.py → bench/esp32-c5/gen。"""
     protoc = _windows_exe("protoc")
     plugin = _windows_exe("protoc-gen-nanopb")
     python = _windows_exe("python") or _windows_exe("python3")
@@ -73,6 +75,10 @@ def generate_code():
     if not os.path.isdir(out_dir):
         os.makedirs(out_dir)
 
+    py_gen = os.path.join(env["PROJECT_DIR"], "gen", "python", "minirpc_gen")
+    if not os.path.isdir(py_gen):
+        os.makedirs(py_gen)
+
     print("[minirpc] 生成 nanopb 绑定 ...")
     subprocess.check_call(
         [
@@ -87,7 +93,19 @@ def generate_code():
         cwd=ROOT,
     )
 
-    print("[minirpc] 生成方法表与 Python 绑定 ...")
+    print("[minirpc] 生成 Python protobuf 绑定 ...")
+    subprocess.check_call(
+        [
+            protoc,
+            "-I",
+            idl,
+            "--python_out=%s" % py_gen,
+            os.path.join(idl, "minirpc.proto"),
+        ],
+        cwd=ROOT,
+    )
+
+    print("[minirpc] 生成方法表与 Python 客户端 ...")
     subprocess.check_call([python, os.path.join(ROOT, "tools", "gen.py")], cwd=ROOT)
 
 
@@ -95,7 +113,7 @@ def add_minirpc_sources():
     """把 minirpc 的 C 源码与头文件路径接进构建。"""
     src_dirs = [
         os.path.join(ROOT, "src"),
-        os.path.join(ROOT, "gen"),
+        os.path.join(env["PROJECT_DIR"], "gen"),
         os.path.join(ROOT, "build", "gen"),
         os.path.join(ROOT, "third_party", "nanopb"),
     ]
@@ -105,13 +123,13 @@ def add_minirpc_sources():
             sys.stderr.write("[minirpc] 缺少源码目录：%s\n" % d)
             env.Exit(1)
 
-    # 头文件搜索路径（框架核心 + 生成代码 + nanopb 运行时）
+    # 头文件搜索路径（框架核心 + 生成代码 + nanopb 运行时 + 基准核心）
     for d in [
         os.path.join(ROOT, "include"),
-        os.path.join(ROOT, "gen"),
+        os.path.join(env["PROJECT_DIR"], "gen"),
         os.path.join(ROOT, "build", "gen"),
         os.path.join(ROOT, "third_party", "nanopb"),
-        os.path.join(ROOT, "tests"),
+        os.path.join(env["PROJECT_DIR"], "bench"),
     ]:
         env.Append(CPPPATH=[d])
 
@@ -122,7 +140,7 @@ def add_minirpc_sources():
 
     # 基准核心（平台无关）
     env.BuildSources(
-        "$BUILD_DIR/mrpc_bench", os.path.join(ROOT, "tests"), "+<bench_codec.c>"
+        "$BUILD_DIR/mrpc_bench", os.path.join(env["PROJECT_DIR"], "bench"), "+<bench_codec.c>"
     )
 
 

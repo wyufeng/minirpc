@@ -2,13 +2,16 @@
 minirpc 生成的类型与打包函数（Python 侧）
 
 本文件由 tools/gen.py 自动生成，请勿手工修改。
-与 C 侧 gen/mrpc_service.h 使用同一份 bench/esp32-c5/idl/minirpc.proto，
+与 C 侧 bench/esp32-c5/gen/mrpc_service.h 使用同一份 bench/esp32-c5/idl/minirpc.proto，
 线格式为 protobuf（nanopb WIRE），两端逐字节一致。
+
+本模块属于 C5 实测工程，不属于框架本体。框架通过
+minirpc.codec.ServiceCodec 接口与它交互，框架不 import 本模块。
 """
 
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 from . import minirpc_pb2 as pb
 
@@ -222,3 +225,33 @@ METHOD_IDS: Dict[str, int] = {
 
 # 布局哈希（与 C 侧 MRPC_LAYOUT_HASH 同源，用于上位机自检）
 LAYOUT_HASH = 0xC80CCC3A
+
+
+# ---------------------------------------------------------------- 框架适配
+
+# Codec 实现框架侧的 minirpc.codec.ServiceCodec 接口（duck typing，
+# 生成代码不 import 框架，避免框架与本份 IDL 产生循环依赖）。
+class Codec:
+    """把本模块的方法表与打包函数适配成框架可用的 ServiceCodec。"""
+
+    method_ids = METHOD_IDS
+
+    def pack_args(self, method: str, args: Mapping[str, Any]) -> bytes:
+        """方法名 + 关键字参数 → 请求负载字节。"""
+        svc, name = method.split('.', 1)
+        fn = globals().get(f"pack_args_{svc}_{name}")
+        if fn is None:
+            raise KeyError(f"未找到参数打包函数: {method}")
+        return fn(**args)
+
+    def unpack_ret(self, method: str, data: bytes) -> Any:
+        """响应负载字节 → 返回值对象。"""
+        svc, name = method.split('.', 1)
+        fn = globals().get(f"unpack_ret_{svc}_{name}")
+        if fn is None:
+            raise KeyError(f"未找到返回值解包函数: {method}")
+        return fn(data)
+
+
+#: 模块级单例，直接传给 minirpc.client.RpcClient(link, codec)
+codec = Codec()

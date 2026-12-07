@@ -1,20 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-生成 WIRE 线格式黄金向量（Python protobuf 运行时 → tests/wire_vectors.json）
+生成 WIRE 线格式黄金向量（Python protobuf 运行时 → bench/esp32-c5/tests/wire_vectors.json）
 
 用途：验证 **C 侧 nanopb 与 Python 侧 protobuf 逐字节一致**。
 
 做法：
   1. 本脚本用 Python 的 protobuf 运行时把一批规范化取值编码成线格式字节；
-  2. tests/test_wire.c 读同一份 JSON，用 nanopb 解码后再重新编码，
+  2. bench/esp32-c5/tests/test_wire.c 读同一份 JSON，用 nanopb 解码后再重新编码，
      要求重新编码的结果与本脚本产出的字节**完全一致**。
 
   只要两端的字段号、字段类型、protobuf3 默认值省略规则有任何差异，
   重新编码的字节就会不同，测试立即失败。
 
 运行：
-    python tests/gen_wire_vectors.py
+    python bench/esp32-c5/tests/gen_wire_vectors.py
 """
 
 from __future__ import annotations
@@ -24,10 +24,12 @@ import os
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "python"))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
-from minirpc import minirpc_pb2 as pb  # noqa: E402
+# 生成产物在 C5 工程内（gen/python/minirpc_gen/），框架本体在 python/
+sys.path.insert(0, os.path.join(ROOT, "bench", "esp32-c5", "gen", "python"))
+
+from minirpc_gen import minirpc_pb2 as pb  # noqa: E402
 
 
 def build_cases():
@@ -85,9 +87,9 @@ def main() -> int:
         })
 
     out = {
-        "generator": "tests/gen_wire_vectors.py",
+        "generator": "bench/esp32-c5/tests/gen_wire_vectors.py",
         "note": "Python protobuf 运行时产出的线格式黄金向量，"
-                "供 tests/test_wire.c 用 nanopb 解码+重编码逐字节复核",
+                "供 bench/esp32-c5/tests/test_wire.c 用 nanopb 解码+重编码逐字节复核",
         "vectors": vectors,
     }
 

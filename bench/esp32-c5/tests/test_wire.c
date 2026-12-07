@@ -4,8 +4,8 @@
  * 目的：验证 **C 侧 nanopb 与 Python 侧 protobuf 产出完全相同的字节**。
  *
  * 做法：
- *   1. tests/gen_wire_vectors.py 用 Python 的 protobuf 运行时生成黄金向量
- *      （tests/wire_vectors.json）；
+ *   1. bench/esp32-c5/tests/gen_wire_vectors.py 用 Python 的 protobuf 运行时生成黄金向量
+ *      （bench/esp32-c5/tests/wire_vectors.json）；
  *   2. 本测试读同一份 JSON，用 nanopb 解码后再重新编码，
  *      要求重编码结果与 Python 产出的字节逐字节相同。
  *
@@ -17,7 +17,7 @@
  *   - 超出 max_size 的字符串必须解码失败（不能写越界）
  *
  * 运行：
- *   ./test_wire tests/wire_vectors.json
+ *   ./test_wire bench/esp32-c5/tests/wire_vectors.json
  */
 
 #include "minirpc.pb.h"
@@ -281,7 +281,7 @@ static void test_encode_matches_python(void)
 {
     printf("\n=== 测试 2：C 侧编码结果与 Python 向量直接比对 ===\n");
 
-    /* 与 tests/gen_wire_vectors.py 里的 DeviceInfo/normal 取值一致 */
+    /* 与 bench/esp32-c5/tests/gen_wire_vectors.py 里的 DeviceInfo/normal 取值一致 */
     minirpc_DeviceInfo info;
     memset(&info, 0, sizeof(info));
     info.model = 0x12345678u;
@@ -349,7 +349,7 @@ int main(int argc, char **argv)
 {
     printf("=== minirpc WIRE 线格式一致性测试 ===\n");
 
-    const char *path = (argc > 1) ? argv[1] : "tests/wire_vectors.json";
+    const char *path = (argc > 1) ? argv[1] : "bench/esp32-c5/tests/wire_vectors.json";
 
     test_roundtrip(path);
     test_encode_matches_python();

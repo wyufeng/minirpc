@@ -8,10 +8,10 @@ minirpc - Python 客户端端到端测试
   2. 响应按 protobuf 线格式解包，返回消息对象
   3. 服务端返回错误帧 → 客户端抛 RpcError
   4. 服务端不回 → 客户端超时抛 RpcTimeout
-  5. 方法名 → 方法 ID 映射取自生成器产物
+  5. 方法名 → 方法 ID 映射取自生成器产物（minirpc_gen.codec）
 
 运行：
-    python tests/test_client.py
+    python bench/esp32-c5/tests/test_client.py
 """
 
 from __future__ import annotations
@@ -21,13 +21,19 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(HERE)
-sys.path.insert(0, os.path.join(ROOT, "python"))
+ROOT = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 
-from minirpc import minirpc_pb2 as pb  # noqa: E402
+# 框架本体在 python/，生成产物在 C5 工程内（gen/python/minirpc_gen/）
+sys.path.insert(0, os.path.join(ROOT, "python"))
+sys.path.insert(0, os.path.join(ROOT, "bench", "esp32-c5", "gen", "python"))
+
 from minirpc.client import Link, RpcClient, RpcError, RpcTimeout  # noqa: E402
 from minirpc.frame import MsgType, build_frame, frame_payload, parse_header  # noqa: E402
-from minirpc import mrpc_types as T  # noqa: E402
+from minirpc_gen import minirpc_pb2 as pb  # noqa: E402
+from minirpc_gen import mrpc_types as T  # noqa: E402
+
+# 框架侧的 ServiceCodec 实现（由生成器产出）
+CODEC = T.codec
 
 _PASS = 0
 _FAIL = 0
@@ -107,7 +113,7 @@ def make_server():
 def test_basic_call():
     print("[测试] 基本调用")
     link = LoopbackLink(make_server())
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     info = client.call("Device.getInfo", T.unpack_ret_Device_getInfo)
     check(isinstance(info, pb.DeviceInfo), "返回值是 protobuf 消息对象")
@@ -124,7 +130,7 @@ def test_basic_call():
 def test_args_roundtrip():
     print("[测试] 参数编解码")
     link = LoopbackLink(make_server())
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     ret = client.call("Device.setLed", T.unpack_ret_Device_setLed, on=True, brightness=100)
     check(isinstance(ret, pb.IntResult), "返回值是 IntResult")
@@ -139,7 +145,7 @@ def test_args_roundtrip():
 def test_float_result():
     print("[测试] 浮点返回值")
     link = LoopbackLink(make_server())
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     ret = client.call("Motor.getSpeed", T.unpack_ret_Motor_getSpeed)
     check(isinstance(ret, pb.FloatValue), "返回值是 FloatValue")
@@ -149,7 +155,7 @@ def test_float_result():
 def test_error_response():
     print("[测试] 错误响应")
     link = LoopbackLink(make_server())
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     try:
         client.call("Device.unknownMethod", T.unpack_ret_Device_getInfo)
@@ -163,7 +169,7 @@ def test_error_response():
 def test_timeout():
     print("[测试] 超时")
     link = LoopbackLink(make_server(), silent=True)
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     t0 = time.monotonic()
     try:
@@ -178,7 +184,7 @@ def test_timeout():
 def test_no_arg_method():
     print("[测试] 无参方法")
     link = LoopbackLink(make_server())
-    client = RpcClient(link)
+    client = RpcClient(link, CODEC)
 
     info = client.call("Device.getInfo", T.unpack_ret_Device_getInfo)
     check(info.model == 0x12345678, "无参方法调用成功")
