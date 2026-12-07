@@ -1,0 +1,120 @@
+==============================================================================
+minirpc 框架在最终固件中的实际占用（链接后 + GC-sections 后）
+build dir : D:\PARA\1-Projects\minirpc\bench\esp32-c5\.pio\build\esp32-c5-tcpsrv
+==============================================================================
+
+【minirpc 框架核心】
+  Flash (text+rodata)              14626 B
+  RAM (data+bss)                    2272 B
+
+【nanopb 生成代码（消息结构）】
+  Flash (text+rodata)                284 B
+  RAM (data+bss)                       0 B
+
+【nanopb 运行时】
+  Flash (text+rodata)              15714 B
+  RAM (data+bss)                       0 B
+
+【生成的 stub（业务方法表）】
+  Flash (text+rodata)               1326 B
+  RAM (data+bss)                       0 B
+
+------------------------------------------------------------------------------
+按源文件明细
+------------------------------------------------------------------------------
+
+  bench 基准代码（不属框架）:
+
+  minirpc 框架核心:
+    minirpc.o                  Flash   4660 B   RAM     0 B
+    minirpc_async.o            Flash   4850 B   RAM  2272 B
+    minirpc_client.o           Flash    782 B   RAM     0 B
+    minirpc_frame.o            Flash   1932 B   RAM     0 B
+    minirpc_link.o             Flash    556 B   RAM     0 B
+    minirpc_tcp_link.o         Flash   1846 B   RAM     0 B
+
+  nanopb 生成代码（消息结构）:
+    minirpc.pb.o               Flash    284 B   RAM     0 B
+
+  nanopb 运行时:
+    pb_common.o                Flash   1796 B   RAM     0 B
+    pb_decode.o                Flash   9042 B   RAM     0 B
+    pb_encode.o                Flash   4876 B   RAM     0 B
+
+  生成的 stub（业务方法表）:
+    mrpc_service.o             Flash   1326 B   RAM     0 B
+
+==============================================================================
+汇总
+==============================================================================
+  minirpc 框架核心               Flash   14626 B    RAM   2272 B
+  生成的 stub（业务方法表）            Flash    1326 B    RAM      0 B
+  nanopb 生成代码（消息结构）          Flash     284 B    RAM      0 B
+  nanopb 运行时                 Flash   15714 B    RAM      0 B
+  ----------------------------------
+  RPC 合计                     Flash   31950 B    RAM   2272 B
+
+  整个固件：Flash 1143483 B / RAM 53120 B
+  → RPC 占固件 Flash 的 2.8%， RAM 的 4.3%
+
+################################################################
+# ASYNC=0 对照
+################################################################
+==============================================================================
+minirpc 框架在最终固件中的实际占用（链接后 + GC-sections 后）
+build dir : D:\PARA\1-Projects\minirpc\bench\esp32-c5\.pio\build\esp32-c5-tcpsrv-noasync
+==============================================================================
+
+【minirpc 框架核心】
+  Flash (text+rodata)               9740 B
+  RAM (data+bss)                       0 B
+
+【nanopb 生成代码（消息结构）】
+  Flash (text+rodata)                284 B
+  RAM (data+bss)                       0 B
+
+【nanopb 运行时】
+  Flash (text+rodata)              15594 B
+  RAM (data+bss)                       0 B
+
+【生成的 stub（业务方法表）】
+  Flash (text+rodata)               1326 B
+  RAM (data+bss)                       0 B
+
+------------------------------------------------------------------------------
+按源文件明细
+------------------------------------------------------------------------------
+
+  bench 基准代码（不属框架）:
+
+  minirpc 框架核心:
+    minirpc.o                  Flash   4558 B   RAM     0 B
+    minirpc_async.o            Flash     68 B   RAM     0 B
+    minirpc_client.o           Flash    782 B   RAM     0 B
+    minirpc_frame.o            Flash   1932 B   RAM     0 B
+    minirpc_link.o             Flash    556 B   RAM     0 B
+    minirpc_tcp_link.o         Flash   1844 B   RAM     0 B
+
+  nanopb 生成代码（消息结构）:
+    minirpc.pb.o               Flash    284 B   RAM     0 B
+
+  nanopb 运行时:
+    pb_common.o                Flash   1796 B   RAM     0 B
+    pb_decode.o                Flash   9036 B   RAM     0 B
+    pb_encode.o                Flash   4762 B   RAM     0 B
+
+  生成的 stub（业务方法表）:
+    mrpc_service.o             Flash   1326 B   RAM     0 B
+
+==============================================================================
+汇总
+==============================================================================
+  minirpc 框架核心               Flash    9740 B    RAM      0 B
+  生成的 stub（业务方法表）            Flash    1326 B    RAM      0 B
+  nanopb 生成代码（消息结构）          Flash     284 B    RAM      0 B
+  nanopb 运行时                 Flash   15594 B    RAM      0 B
+  ----------------------------------
+  RPC 合计                     Flash   26944 B    RAM      0 B
+
+  整个固件：Flash 1141111 B / RAM 50848 B
+  → RPC 占固件 Flash 的 2.4%， RAM 的 0.0%

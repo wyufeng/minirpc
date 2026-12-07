@@ -436,4 +436,4 @@ M=4 / D=8 → 全局 12 个在途。同一端点突发请求的最坏延迟：
 | 9 | `mrpc_async_worker_main()` 在**锁外**调用 `mq_pop()` → 多 worker 并发推进 `g_pool.head` / 递减 `g_pool.count`（TSAN 报 write-write data race）→ 同一队列元素可能被两个 worker 同时取走（INV-1 破）、队列状态错乱 | **已修**（取件移入锁内，与 `mq_push` / `mrpc_async_step` 一致） |
 | 10 | 32 位（C5）结构体布局未实测 | **已修**（C5 实机 `sizeof` 打印，门禁 PASS，见 §2.1 / §8.2） |
 | 11 | C5 上的并发压测（多端点 × 突发）未落地 | **已修**（C1–C4 用例全通过，见 §8.2） |
-| 12 | 通过 agent 工具直接跑 `pio run` 挂死（沙箱删除钩子拦截 SCons 批量清理 `.o`，单次 ≥50 个触发阈值） | **已规避**（`tools/c5_flash.bat` 在独立 cmd 进程里跑编译/烧录，脱离 agent 进程树；已加入 `.gitignore` 防明文 WiFi 凭据入库） |
+| 12 | 通过 agent 工具直接跑 `pio run` 挂死（沙箱删除钩子拦截 SCons 批量清理 `.o`，单次 ≥50 个触发阈值） | **已根治**（根因不是「必须在 agent 进程树外跑」，而是**复用 build 目录 → 改过 ini 后 SCons 批量清旧 `.o` 触发删除拦截**。用**全新 build 目录**（`PLATFORMIO_BUILD_DIR=.pio/build/<新名>`）在 agent 内直接 `pio run` 实测**一次通过**，同目录二次增量编译也正常（3.49 s）。临时脚本 `tools/c5_flash.bat` 已删除，不再需要） |

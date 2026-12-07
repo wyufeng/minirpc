@@ -33,6 +33,3 @@ third_party/nanopb-0.4.9.3/
 
 # ---- opencode review 工作区 ----
 .opencode/
-
-# ---- 本地烧录脚本（含 WiFi 明文凭据，禁止入库）----
-tools/c5_flash.bat

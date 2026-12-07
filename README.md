@@ -187,6 +187,61 @@ pio run -e esp32-c5-tcpsrv            # 宏开
 > 两个 env 都要在**独立的 build 目录**下编译（`PLATFORMIO_BUILD_DIR`），
 > 否则改过 `platformio.ini` 后 SCons 要批量清旧 `.o`，容易触发工具链的删除拦截。
 > 凭据用 `MRPC_WIFI_SSID` / `MRPC_WIFI_PASS` 环境变量注入，**不要提交进仓库**。
+>
+> ```bash
+> # 首次或改动过 platformio.ini 后，换一个新目录名即可
+> PLATFORMIO_BUILD_DIR=.pio/build/async-on  pio run -e esp32-c5-tcpsrv
+> PLATFORMIO_BUILD_DIR=.pio/build/async-off pio run -e esp32-c5-tcpsrv-noasync
+> ```
+>
+> 同一 build 目录的**二次增量编译是正常的**（实测 3.49 s），
+> 只有「改过 ini → 批量清 `.o`」这一种情况会被拦。
+
+### RPC 部分的独立占用（不含 WiFi/TCP/Arduino）
+
+上一节的 RAM/Flash 是**整个固件**的总量。要看「minirpc 自己占多少」，得把最终 ELF 里
+存活（链接松弛 + `--gc-sections` 之后）的符号按源目标文件归因。测量脚本：
+[`bench/esp32-c5/scripts/measure_rpc_cost.py`](bench/esp32-c5/scripts/measure_rpc_cost.py)，
+原始输出：[`bench/esp32-c5/results/2026-12-07-rpc-only-cost.txt`](bench/esp32-c5/results/2026-12-07-rpc-only-cost.txt)。
+
+| 组成 | ASYNC=1 Flash | ASYNC=1 RAM | ASYNC=0 Flash | ASYNC=0 RAM |
+|---|---:|---:|---:|---:|
+| minirpc 框架核心（6 个 .o） | 14626 B | **2272 B** | 9740 B | 0 B |
+| 生成的 stub（`mrpc_service.o` 业务方法表） | 1326 B | 0 B | 1326 B | 0 B |
+| nanopb 生成代码（消息结构） | 284 B | 0 B | 284 B | 0 B |
+| nanopb 运行时（pb_common/decode/encode） | 15714 B | 0 B | 15594 B | 0 B |
+| **RPC 合计** | **31950 B** | **2272 B** | **26944 B** | **0 B** |
+| 占整个固件 | 2.8% | 4.3% | 2.4% | 0.0% |
+
+按源文件明细（ASYNC=1，链接后）：
+
+| 源文件 | Flash | RAM | 说明 |
+|---|---:|---:|---|
+| `minirpc_async.o` | 4850 B | **2272 B** | 异步 job 池；RAM 全在这个文件（`g_pool`） |
+| `minirpc.o` | 4660 B | 0 B | 分发 / 端点管理 / 编解码入口 |
+| `minirpc_frame.o` | 1932 B | 0 B | 帧解析、CRC16 |
+| `minirpc_tcp_link.o` | 1846 B | 0 B | TCP 链路层 |
+| `minirpc_client.o` | 782 B | 0 B | 客户端侧 |
+| `minirpc_link.o` | 556 B | 0 B | 链路抽象接口 |
+| `mrpc_service.o` | 1326 B | 0 B | 自动生成的业务方法表 |
+| `pb_decode.o` | 9042 B | 0 B | nanopb 解码（**最占 Flash 的单项**） |
+| `pb_encode.o` | 4876 B | 0 B | nanopb 编码 |
+| `pb_common.o` | 1796 B | 0 B | nanopb 公共 |
+| `minirpc.pb.o` | 284 B | 0 B | 消息结构（描述符） |
+
+**三条结论**：
+
+1. **异步能力的真实成本是 RAM 2272 B + Flash 4886 B**（框架核心 14626 − 9740）。
+   RAM 的 2272 B 全部来自 `minirpc_async.o` 里的 `g_pool` 全局结构，与之前整表对照的
+   `+2272 B` **完全吻合** —— 两条独立测法互相印证。
+2. ** nanopb 才是 Flash 大头**：整个 RPC 栈 31950 B Flash 里，nanopb 运行时占 15998 B（50%）。
+   如果要压 Flash，优先考虑裁剪 nanopb 特性或换更小的序列化方案，
+   而不是动 minirpc 自己的代码。
+3. **ASYNC=0 时框架 RAM 占用为 0**：异步块连编译都不进，端点结构里也不留位置，
+   宏关路径在 32 位 C5 上是真正的零成本。
+
+> Flash 归因用 ELF 存活符号的大小（链接松弛后的真值）；
+> RAM 归因用 `firmware.map` 的段条目（`nm` 对 bss 符号会算到下一个符号，不可靠）。
 
 ### 运行时内存结构（32 位 C5 实测）
 
