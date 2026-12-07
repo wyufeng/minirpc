@@ -4,11 +4,21 @@
  * 对应设计契约 §9.2 的 T15「宏=0 产物等价」与验收标准 A2。
  *
  * 本用例在**宏关闭**下编译：
- *   - 异步代码完全不编入（src/minirpc_async.c 里没有任何符号）；
- *   - 端点上**没有** job 池字段（零内存成本）；
- *   - 但 mrpc_endpoint_set_osal() 仍然存在且安全（只存指针，不生效），
- *     因此上层代码不需要条件编译；
+ *   - 异步运行时**完全不编入**（src/minirpc_async.c 里没有异步实现的符号，
+ *     只有 3 个「直发等价」桩函数，见下）；
+ *   - 端点上**没有**在途表 / 发送队列 / 引用计数字段（零内存成本）；
+ *   - 但 mrpc_async_pool_init() / mrpc_async_pool_shutdown() 等 API **仍然存在**
+ *     且安全（只存指针，不生效），因此上层代码不需要条件编译；
  *   - 标记了 async_capable 的方法**同步执行**，行为与异步版完全等价。
+ *
+ * 关于「产物等价」的可核查证据：
+ *   - 端点尺寸：宏开启比宏关闭多出 flights[] + txq[] + 引用计数字段；
+ *     门禁（tools/compile.sh）会对比两个数字，确认异步字段**只在宏开启时存在**。
+ *   - 符号：宏关闭的产物里**没有**异步实现的符号
+ *     （mrpc_async_submit / mrpc_async_process / mrpc_async_pool_init ...）。
+ *     注意 mrpc_async_tx_send / mrpc_async_tx_flush / mrpc_async_req_id_in_use
+ *     这三个是「宏关闭时的直发等价桩」，必须存在 —— minirpc.c 的发送路径
+ *     无条件调用它们（不这么做就要在发送路径上写一堆 #if）。
  *
  * 编译：
  *   gcc -std=c99 -Wall -Wextra -DMRPC_ENABLE_ASYNC=0 -Iinclude \
@@ -180,18 +190,16 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
     test_recv_frame_view,
+    NULL,
     NULL
 };
 
-/* 假 OSAL：宏关闭时框架**不会**用它（post 根本不会被调用） */
-static int fake_post(void *user, void (*fn)(void *), void *arg)
-{
-    (void)user;
-    (void)fn;
-    (void)arg;
-    return MRPC_OK;
-}
+/* ------------------------------------------------------------ 假 OSAL */
 
+/*
+ * 宏关闭时框架**不会**用这个 OSAL（异步路径整段不编入）。
+ * 这里保留一份只为验证「mrpc_async_pool_init() 在宏关闭时仍然安全」。
+ */
 static void fake_lock(void *user)
 {
     (void)user;
@@ -202,10 +210,25 @@ static void fake_unlock(void *user)
     (void)user;
 }
 
+static int fake_notify_post(void *user)
+{
+    (void)user;
+    return MRPC_OK;
+}
+
+static int fake_notify_wait(void *user, uint32_t timeout_ms)
+{
+    (void)user;
+    (void)timeout_ms;
+    return MRPC_ERR_TIMEOUT;
+}
+
 static const mrpc_osal_ops FAKE_OSAL = {
-    fake_post,
     fake_lock,
-    fake_unlock
+    fake_unlock,
+    NULL,
+    fake_notify_post,
+    fake_notify_wait
 };
 
 /* ------------------------------------------------------------ T15 */
@@ -232,12 +255,15 @@ int main(void)
 
     mrpc_endpoint_init(&ep, "server", &link, &TEST_OPS);
 
-    /* set_osal 在宏关闭时仍然存在且安全（只存指针，不生效） */
-    mrpc_endpoint_set_osal(&ep, &FAKE_OSAL);
-    mrpc_endpoint_set_osal_user(&ep, &side);
+    /*
+     * 全局池 API 在宏关闭时仍然存在且安全：
+     * 只存指针，不生效（不会真的起 worker，也不会真的入队）。
+     */
+    CHECK(mrpc_async_pool_init(&FAKE_OSAL, &side) == MRPC_OK, "宏关闭时 pool_init 应安全返回");
+    CHECK(mrpc_async_pool_ready() == 0, "宏关闭时池永远不应就绪");
+    mrpc_async_pool_shutdown();
+
     mrpc_endpoint_set_async_timeout(&ep, 1000u);
-    CHECK(ep.osal == &FAKE_OSAL, "set_osal 应只是存下指针");
-    CHECK(ep.osal_user == &side, "set_osal_user 应只是存下指针");
 
     /* 塞一个请求帧 */
     {

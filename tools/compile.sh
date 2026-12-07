@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 mkdir -p build
 
-INC="-Iinclude -Ibench/esp32-c5/gen -Ibuild/gen -Ithird_party/nanopb"
+INC="-Iinclude -Isrc -Ibench/esp32-c5/gen -Ibuild/gen -Ithird_party/nanopb"
 OPT="-std=c99 -O2 -Wall -Wextra -Wno-unused-parameter"
 
 # nanopb 运行时单独编译，避免第三方代码的告警淹没自有代码的告警
@@ -108,8 +108,8 @@ gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_response_delivery_async \
 # 它同时是唯一能抓到「OSAL lock/unlock 缺失导致的数据竞争」的用例
 # （TSAN 复跑见门禁末尾），因此必须进构建门禁，不能只靠人工回归。
 #
-# worker 模式两种都要跑：pool（共享线程池）与 perjob（每个 job 新建一个任务）。
-# 适配层可以自由选择这两种形态，框架不关心 —— 唤醒机制在两种形态下都必须成立。
+# v2 架构下只有一种形态：**全局 MQ + 固定 worker 池**。
+# 适配层只提供「起 N 个常驻 worker」+「通知/等待」，没有 perjob 模式了。
 echo "-- 编译 test_concurrent_tcp（真实并发：真线程 + 真 TCP） --"
 gcc $OPT $INC -pthread -DMRPC_ENABLE_ASYNC=1 -o build/test_concurrent_tcp \
     tests/test_concurrent_tcp.c \
@@ -160,36 +160,68 @@ echo "===== 宏开启下的既有回归（A2 / A3：行为不得漂移） ====="
 
 echo
 echo "===== 真实并发回归（真线程 + 真 TCP：并行度 / req_id 配对 / payload 不串） ====="
-echo "-- worker 模式：pool（共享线程池） --"
-./build/test_concurrent_tcp pool
-echo "-- worker 模式：perjob（每个 job 新建一个任务） --"
-./build/test_concurrent_tcp perjob
+echo "-- 全局 MQ + 固定 worker 池（M=4 / D=8） --"
+./build/test_concurrent_tcp
 
 # ---------------------------------------------------------------- T15 / A2 尺寸与符号
 #
-# 宏关闭时：端点上**没有** job 池字段，产物里也没有任何异步实现的符号。
+# 宏关闭时：端点上**没有**异步状态块，产物里也**没有**异步实现的符号。
+#
 # 两条都是「宏可关闭、关闭时产物与今天等价」的可核查证据。
+#
+# 尺寸核算（v2 架构）：
+#   端点的异步状态收在**最后一个成员** mrpc_endpoint_async 里（头文件里有编译期断言保证），
+#   所以：
+#     宏开启：sizeof(endpoint) == offsetof(async) + sizeof(async)     —— 精确相等
+#     宏关闭：sizeof(endpoint) == offsetof(async) + 对齐 padding      —— 只剩 0..7 字节
+#   端点里**没有**全局 MQ —— 全局 MQ 是全局唯一的单份队列，
+#   放在端点上就是纯浪费（D=8 时每端点多 2 KB）。
+#
+# 符号核算：
+#   宏关闭时产物里只剩**公共 API 桩**（tx_send / flush / req_id_in_use / pool_* / step / ...），
+#   这些必须存在（否则上层移植代码要条件编译）；
+#   真正属于异步实现的符号（submit / worker_main / process / scan / mq_pop）
+#   一个都不许出现。
 echo
 echo "===== T15 / A2：宏关闭时的尺寸与符号检查 ====="
 ON_SIZE=$(./build/test_async | grep -o 'sizeof(mrpc_endpoint)=[0-9]*' | head -1 | cut -d= -f2)
 OFF_SIZE=$(./build/test_async_macro_off | grep -o 'sizeof(mrpc_endpoint)=[0-9]*' | head -1 | cut -d= -f2)
-JOB_SIZE=$(./build/test_async | grep -o 'sizeof(mrpc_async_job)=[0-9]*' | head -1 | cut -d= -f2)
-POOL_BYTES=$((4 * JOB_SIZE))
-DELTA=$((ON_SIZE - OFF_SIZE))
+ASYNC_BLOCK=$(./build/test_async | grep -o 'sizeof(mrpc_endpoint_async)=[0-9]*' | head -1 | cut -d= -f2)
+ASYNC_OFFSET=$(./build/test_async | grep -o 'offsetof(async)=[0-9]*' | head -1 | cut -d= -f2)
+MQ_ITEM=$(./build/test_async | grep -o 'sizeof(mrpc_mq_item)=[0-9]*' | head -1 | cut -d= -f2)
+MQ_DEPTH=$(./build/test_async | grep -o 'D(MQ)=[0-9]*' | head -1 | cut -d= -f2)
 echo "   宏开启 sizeof(mrpc_endpoint)=$ON_SIZE"
 echo "   宏关闭 sizeof(mrpc_endpoint)=$OFF_SIZE"
-echo "   job 池 sizeof(mrpc_async_job)=$JOB_SIZE × $POOL_BYTES（4 槽）"
-if [ "$DELTA" -ne "$POOL_BYTES" ]; then
-    echo "[FAIL] 宏关闭时端点里仍残留 $DELTA 字节（应为 0），job 池没有真正剔除" >&2
+echo "   端点异步块 sizeof(mrpc_endpoint_async)=$ASYNC_BLOCK @ offset $ASYNC_OFFSET"
+echo "   全局队列元素 sizeof(mrpc_mq_item)=$MQ_ITEM × $MQ_DEPTH 槽（全局单份，不在端点上）"
+
+# 宏开启：异步块紧贴在端点尾部，中间没有空洞。
+if [ $((ASYNC_OFFSET + ASYNC_BLOCK)) -ne "$ON_SIZE" ]; then
+    echo "[FAIL] 宏开启时端点 = offset($ASYNC_OFFSET) + 块($ASYNC_BLOCK) != sizeof($ON_SIZE) —— 端点布局与设计不符" >&2
     exit 1
 fi
-echo "   差值 $DELTA = job 池字节数 → 宏关闭时 job 池确实不编入"
-if nm build/test_async_macro_off | grep -q 'mrpc_async_'; then
-    echo "[FAIL] 宏关闭的产物里出现了异步实现的符号" >&2
-    nm build/test_async_macro_off | grep 'mrpc_async_' >&2
+echo "   宏开启：$ASYNC_OFFSET + $ASYNC_BLOCK = $ON_SIZE ✓（异步块紧贴端点尾部）"
+
+# 宏关闭：端点只比「同步前缀 + 对齐 padding」大一点点，
+# 也就是异步块的空间**确实没有被预留**。
+PAD=$((OFF_SIZE - ASYNC_OFFSET))
+if [ "$PAD" -lt 0 ] || [ "$PAD" -gt 7 ]; then
+    echo "[FAIL] 宏关闭时端点尺寸 $OFF_SIZE 与同步前缀 $ASYNC_OFFSET 相差 $PAD 字节 —— 异步块的空间没被剔除" >&2
     exit 1
 fi
-echo "   宏关闭的产物里没有任何 mrpc_async_* 符号"
+echo "   宏关闭：$OFF_SIZE = 前缀 $ASYNC_OFFSET + 对齐 padding $PAD ✓（异步块空间已剔除）"
+
+# 宏关闭的产物里，异步**实现**的符号一个都不许有。
+# 公共 API 桩（tx_send / flush / req_id_in_use / pool_* / step / endpoint_*）
+# 是必须保留的 —— 它们让上层移植代码不需要条件编译。
+IMPL_SYMS=$(nm build/test_async_macro_off | grep -o 'mrpc_async_[a-z_]*' | sort -u \
+    | grep -v -x -E 'mrpc_async_tx_send|mrpc_async_tx_flush|mrpc_async_req_id_in_use|mrpc_async_pool_init|mrpc_async_pool_shutdown|mrpc_async_pool_ready|mrpc_async_step|mrpc_async_queue_depth|mrpc_async_queue_capacity|mrpc_async_endpoint_pending|mrpc_async_endpoint_close' || true)
+if [ -n "$IMPL_SYMS" ]; then
+    echo "[FAIL] 宏关闭的产物里出现了异步实现的符号：" >&2
+    echo "$IMPL_SYMS" >&2
+    exit 1
+fi
+echo "   宏关闭的产物里只有公共 API 桩，没有任何异步实现符号"
 
 echo
 echo "===== test_wire（与 Python protobuf 逐字节比对） ====="
@@ -290,10 +322,8 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     gcc $OPT -g -fsanitize=address,undefined $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
         -o build/test_concurrent_tcp_asan tests/test_concurrent_tcp.c src/minirpc.c $ASYNC_SRC \
         src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c src/minirpc_tcp_link.c
-    echo "-- test_concurrent_tcp (ASAN, pool) --"
-    ./build/test_concurrent_tcp_asan pool
-    echo "-- test_concurrent_tcp (ASAN, perjob) --"
-    ./build/test_concurrent_tcp_asan perjob
+    echo "-- test_concurrent_tcp (ASAN) --"
+    ./build/test_concurrent_tcp_asan
 
     gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
         -o build/endpoint_diff_harness_asan tests/endpoint_diff_harness.c src/minirpc.c $ASYNC_SRC \
@@ -322,17 +352,14 @@ if gcc $OPT -g -O1 -fsanitize=thread $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
     # WSL 下 TSAN 需要关掉 ASLR 才能稳定运行（否则报 "unexpected memory mapping"）
     TSAN_RC=0
     if command -v setarch >/dev/null 2>&1; then
-        setarch "$(uname -m)" -R ./build/test_concurrent_tcp_tsan pool >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
-        setarch "$(uname -m)" -R ./build/test_concurrent_tcp_tsan perjob >build/tsan_concurrent_perjob.log 2>&1 || TSAN_RC=$?
+        setarch "$(uname -m)" -R ./build/test_concurrent_tcp_tsan >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
     else
-        ./build/test_concurrent_tcp_tsan pool >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
-        ./build/test_concurrent_tcp_tsan perjob >build/tsan_concurrent_perjob.log 2>&1 || TSAN_RC=$?
+        ./build/test_concurrent_tcp_tsan >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
     fi
-    cat build/tsan_concurrent_perjob.log
-    if grep -q "WARNING: ThreadSanitizer" build/tsan_concurrent.log build/tsan_concurrent_perjob.log; then
+    cat build/tsan_concurrent.log
+    if grep -q "WARNING: ThreadSanitizer" build/tsan_concurrent.log; then
         echo "[FAIL] TSAN 报告数据竞争（详见 build/tsan_concurrent.log）" >&2
         sed -n '1,80p' build/tsan_concurrent.log >&2
-        sed -n '1,80p' build/tsan_concurrent_perjob.log >&2
         exit 1
     fi
     if [ "$TSAN_RC" -ne 0 ]; then

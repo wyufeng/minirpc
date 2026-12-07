@@ -410,6 +410,7 @@ static const mrpc_link_ops g_link_ops = {
     shm_send_frame,
     shm_recv_frame_view,
     shm_on_view_consumed,
+    NULL,
 };
 
 /* ============================================================== 全局状态 */
@@ -935,10 +936,10 @@ void setup()
      *   - 业务状态互斥量（异步化后 impl 可能并发进入）
      *   - 起 TCP server（连 WiFi → listen → accept 任务）
      *
-     * 异步化的关键链路在这里闭环：
+     * 异步化的关键链路在这里闭环（v2 架构：全局 MQ + 固定 worker 池）：
      *   耗时方法在 worker 任务里 vTaskDelay（让出 CPU），
-     *   跑完敲 minirpc_tcp_link_wake() 叫醒 poll 任务，
-     *   poll 任务立刻扫 job 池把响应发出去。
+     *   跑完由 worker **自己**判权并把响应帧写出去（经端点发送队列），
+     *   不再需要 UDP 唤醒通道去叫醒 poll 线程。
      */
     g_state_mutex = xSemaphoreCreateMutex();
     if (g_state_mutex == NULL) {

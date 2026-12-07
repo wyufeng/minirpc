@@ -143,6 +143,7 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
     test_recv_frame_view,
+    NULL,
     NULL
 };
 

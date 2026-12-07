@@ -3,13 +3,15 @@
  *
  * 见 include/minirpc_tcp_link.h 的设计说明。
  *
- * 三条硬约束（改动时不要碰）：
+ * 四条硬约束（改动时不要碰）：
  *   1. recv_frame_view 必须**有界返回**：无数据时返回 MRPC_ERR_TIMEOUT，
  *      不得无限阻塞（异步路径的必要条件，见设计契约 §8）。
  *   2. 返回的视图必须指向链路自有的稳定缓冲（frame_buf），
  *      不能指向解析器内部 —— 解析器的已交付区会被下一次 feed 丢弃。
  *   3. 不得把 socket 的 EAGAIN/EWOULDBLOCK 当成错误帧处理：
  *      「暂时没数据」与「链路坏了」是两回事。
+ *   4. **发送不得阻塞**：一次 send() 写不完就把剩下的留在 txbuf 里，
+ *      绝不 select 等可写 —— 在全局 worker 池下，阻塞写会拖死整个系统。
  */
 
 #include "minirpc_tcp_link.h"
@@ -49,7 +51,7 @@ int minirpc_tcp_link_wsa_init(void)
         return MRPC_OK;
     }
     WSADATA wsa;
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    if (WSAStartup(MAKE(2, 2), &wsa) != 0) {
         return MRPC_ERR_DISPATCH;
     }
     done = 1;
@@ -185,12 +187,74 @@ int minirpc_tcp_connect(const char *host, uint16_t port, minirpc_tcp_link *tl)
     return MRPC_OK;
 }
 
-/* ------------------------------------------------------------ 链路 ops */
+/* ------------------------------------------------------------ 发送 */
 
+/*
+ * 把链路内部发送缓冲里的待发字节推出去（非阻塞）。
+ *
+ * 只调一次 send，能写多少写多少；EWOULDBLOCK 就停下，剩下的留着。
+ * **绝不 select 等可写** —— 那会把 worker 卡死（见文件头约束 4）。
+ */
+static int tcp_flush_tx(minirpc_tcp_link *tl)
+{
+    while (tl->tx_off < tl->tx_len) {
+        int n = (int)send(tl->fd, (const char *)(tl->txbuf + tl->tx_off),
+                          (size_t)(tl->tx_len - tl->tx_off), 0);
+        if (n > 0) {
+            tl->tx_off = (uint16_t)(tl->tx_off + n);
+            continue;
+        }
+        if (n < 0) {
+#if defined(_WIN32) || defined(_WIN64)
+            int e = WSAGetLastError();
+            if (e == WSAEWOULDBLOCK) {
+                break; /* 发送缓冲满：留着，等下一轮 */
+            }
+            if (e == WSAEINTR) {
+                continue;
+            }
+#else
+            int e = errno;
+            if (e == EWOULDBLOCK || e == EAGAIN) {
+                break; /* 发送缓冲满：留着，等下一轮 */
+            }
+            if (e == EINTR) {
+                continue;
+            }
+#endif
+        }
+        return MRPC_ERR_DISPATCH;
+    }
+    if (tl->tx_off >= tl->tx_len) {
+        tl->tx_off = 0;
+        tl->tx_len = 0;
+    }
+    return MRPC_OK;
+}
+
+int minirpc_tcp_link_flush_tx(minirpc_tcp_link *tl)
+{
+    if (tl == NULL) {
+        return MRPC_ERR_DISPATCH;
+    }
+    return tcp_flush_tx(tl);
+}
+
+/*
+ * 发送一整帧。
+ *
+ * 语义：**「已被链路接收」**，不等于「已经离开网卡」。
+ *   - 帧先整体进入 txbuf；
+ *   - 立刻尝试非阻塞地推出去，能写多少写多少；
+ *   - 剩下的字节留在 txbuf 里，由 flush_tx() 在后续轮次推。
+ *
+ * 返回 MRPC_ERR_NO_SPACE 表示 txbuf 装不下（对端根本不在读），
+ * 调用方据此决定丢弃或重试 —— 框架的上层绝不会因此阻塞 worker。
+ */
 static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
 {
     minirpc_tcp_link *tl = (minirpc_tcp_link *)link->user;
-    uint16_t sent = 0;
+    size_t pending;
 
     if (tl == NULL || frame == NULL) {
         return MRPC_ERR_DISPATCH;
@@ -208,283 +272,47 @@ static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     }
 #endif
 
-    while (sent < len) {
-        int n = (int)send(tl->fd, (const char *)(frame + sent), (size_t)(len - sent), 0);
-        if (n > 0) {
-            sent = (uint16_t)(sent + n);
-            continue;
+    /* 上一帧还有没写完的字节：先尽力推一把，推不动就得等 */
+    pending = (size_t)(tl->tx_len - tl->tx_off);
+    if (pending > 0u) {
+        (void)tcp_flush_tx(tl);
+        if ((size_t)(tl->tx_len - tl->tx_off) > 0u) {
+            return MRPC_ERR_NO_SPACE;
         }
-        if (n < 0) {
-#if defined(_WIN32) || defined(_WIN64)
-            int e = WSAGetLastError();
-            if (e == WSAEWOULDBLOCK) {
-                /* 发送缓冲满：等可写 */
-                fd_set wfds;
-                struct timeval tv;
-                FD_ZERO(&wfds);
-                FD_SET(tl->fd, &wfds);
-                tv.tv_sec = 0;
-                tv.tv_usec = 1000;
-                (void)select(0, NULL, &wfds, NULL, &tv);
-                continue;
-            }
-#else
-            int e = errno;
-            if (e == EWOULDBLOCK || e == EAGAIN) {
-                fd_set wfds;
-                struct timeval tv;
-                FD_ZERO(&wfds);
-                FD_SET(tl->fd, &wfds);
-                tv.tv_sec = 0;
-                tv.tv_usec = 1000;
-                (void)select(tl->fd + 1, NULL, &wfds, NULL, &tv);
-                continue;
-            }
-            if (e == EINTR) {
-                continue;
-            }
-#endif
-        }
-        return MRPC_ERR_DISPATCH;
     }
+
+    if ((size_t)len > sizeof(tl->txbuf)) {
+        return MRPC_ERR_NO_SPACE;
+    }
+    if ((size_t)(tl->tx_len - tl->tx_off) + (size_t)len > sizeof(tl->txbuf)) {
+        return MRPC_ERR_NO_SPACE;
+    }
+
+    memcpy(tl->txbuf + tl->tx_len, frame, len);
+    tl->tx_len = (uint16_t)(tl->tx_len + len);
+
+    /* 尽力写出去；写不完的留在缓冲里，不阻塞 */
+    (void)tcp_flush_tx(tl);
     return MRPC_OK;
 }
 
-/* ------------------------------------------------------------ 自唤醒通道 */
+/* ------------------------------------------------------------ 收帧 */
 
 /*
- * 唤醒通道：一个「单向字节通道」，worker 往里写，poll 线程从里读。
+ * 等 socket 可读（**有界**）。
  *
- * 按平台分两种实现：
- *   POSIX（Linux / macOS / WSL）→ pipe()，**可靠**，信号字节不会丢；
- *   Windows / ESP32(lwIP) / 其它 → UDP 回环 socket 对，best-effort。
+ * 返回：1 = 数据可读；0 = 超时；-1 = 出错。
  *
- *   为什么 ESP32 不用 pipe()：ESP-IDF **不提供** pipe() 实现
- *   （无 unistd.h 的 pipe 声明，esp_libc / lwip / vfs 里都没有）。
- *   链接期才暴露这个问题，所以 ESP32 必须走 UDP 回环。
- *
- *   UDP 那条路径在理论上可能丢一个 datagram（回环实际丢包率极低，
- *   接收缓冲 200KB 级而我们每次只发 1 字节）。丢了的唯一后果是
- *   「这一次唤醒没生效」→ 退回等 recv 超时再扫 job 池，**延迟变大但不出错**。
- *
- *   平台判据：
- *     _WIN32/_WIN64 → Winsock
- *     __unix__      → POSIX 且有 pipe()
- *     其它          → lwIP 等裸机网络栈（UDP 回环）
- *   注意：不能只看「不是 Windows 就是 POSIX」—— ESP32 走的是 lwIP 的
- *   POSIX 风格 socket API，但没有 pipe()。
- *
- * 结构：
- *   wake_r —— 读端（被 select 监听）
- *   wake_w —— 写端（worker 往这里写一个字节）
- *
- * 语义：**电平触发**。信号字节留在通道里直到被读走，
- * 所以「信号先到、poll 后进 select」也不会丢唤醒 ——
- * 这正是「先唤醒、后扫描」能成立的前提。
- *
- * 两端都设成非阻塞：排空信号时不能阻塞（poll 线程持有链路）。
+ * 没有「唤醒通道」了：响应由 worker 自己写出去，poll 线程不需要被叫醒。
  */
-#if defined(_WIN32) || defined(_WIN64)
-#define MRPC_TCP_WAKE_UDP 1
-#elif defined(__unix__)
-#define MRPC_TCP_WAKE_UDP 0
-#else
-/* ESP32 / lwIP / 其它裸机网络栈 */
-#define MRPC_TCP_WAKE_UDP 1
-#endif
-
-#if MRPC_TCP_WAKE_UDP
-
-/* UDP 回环 socket 对（Windows / lwIP / 其它） */
-static int wake_channel_create(int *out_r, int *out_w)
-{
-    int r;
-    int w;
-    struct sockaddr_in sa;
-    socklen_t len = sizeof(sa);
-
-    r = (int)socket(AF_INET, SOCK_DGRAM, 0);
-    if (r < 0) {
-        return -1;
-    }
-
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = 0;
-    if (bind(r, (struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
-        MRPC_TCP_CLOSE(r);
-        return -1;
-    }
-    /* 取回内核分配的端口，写端要连到它 */
-    if (getsockname(r, (struct sockaddr *)&sa, &len) != 0) {
-        MRPC_TCP_CLOSE(r);
-        return -1;
-    }
-
-    w = (int)socket(AF_INET, SOCK_DGRAM, 0);
-    if (w < 0) {
-        MRPC_TCP_CLOSE(r);
-        return -1;
-    }
-    if (connect(w, (struct sockaddr *)&sa, (socklen_t)sizeof(sa)) != 0) {
-        MRPC_TCP_CLOSE(r);
-        MRPC_TCP_CLOSE(w);
-        return -1;
-    }
-
-    (void)set_nonblocking(r);
-    (void)set_nonblocking(w);
-
-    *out_r = r;
-    *out_w = w;
-    return 0;
-}
-
-static void wake_channel_destroy(int *r, int *w)
-{
-    if (*r >= 0) {
-        MRPC_TCP_CLOSE(*r);
-        *r = -1;
-    }
-    if (*w >= 0) {
-        MRPC_TCP_CLOSE(*w);
-        *w = -1;
-    }
-}
-
-/*
- * 排空读端里的信号字节（读到 EWOULDBLOCK 为止）。
- *
- * 返回 1 = 期间读到过字节（说明有 pending 唤醒）；0 = 通道是空的。
- *
- * **唤醒字节本身就是唤醒信号的载体**，不需要额外的标志位：
- * 字节留在接收缓冲里直到被读走 —— 这就是「电平触发」，
- * 「信号先到、poll 后进 select」也不会丢。
- */
-static int wake_channel_drain(int r)
-{
-    uint8_t buf[64];
-    int got = 0;
-
-    for (;;) {
-        int n = (int)recv(r, (char *)buf, sizeof(buf), 0);
-        if (n <= 0) {
-            break;
-        }
-        got = 1;
-    }
-    return got;
-}
-
-static void wake_channel_signal(int w)
-{
-    uint8_t b = 1u;
-    (void)send(w, (const char *)&b, 1, 0);
-}
-
-#else /* POSIX 且有 pipe() */
-
-/* POSIX：pipe()，可靠不丢 */
-static int wake_channel_create(int *out_r, int *out_w)
-{
-    int fds[2];
-
-    if (pipe(fds) != 0) {
-        return -1;
-    }
-    (void)set_nonblocking(fds[0]);
-    (void)set_nonblocking(fds[1]);
-    *out_r = fds[0];
-    *out_w = fds[1];
-    return 0;
-}
-
-static void wake_channel_destroy(int *r, int *w)
-{
-    if (*r >= 0) {
-        MRPC_TCP_CLOSE(*r);
-        *r = -1;
-    }
-    if (*w >= 0) {
-        MRPC_TCP_CLOSE(*w);
-        *w = -1;
-    }
-}
-
-/* 排空读端里的信号字节（读到 EAGAIN 为止）。返回 1 = 有 pending 唤醒。 */
-static int wake_channel_drain(int r)
-{
-    uint8_t buf[64];
-    int got = 0;
-
-    for (;;) {
-        ssize_t n = read(r, buf, sizeof(buf));
-        if (n <= 0) {
-            break;
-        }
-        got = 1;
-    }
-    return got;
-}
-
-static void wake_channel_signal(int w)
-{
-    uint8_t b = 1u;
-    ssize_t n = write(w, &b, 1);
-    (void)n;
-}
-
-#endif /* 平台 */
-
-/*
- * 唤醒本链路的 poll 线程。
- *
- * **唯一允许跨线程调用的链路接口**：只往唤醒通道写一个字节，
- * 不碰解析器、帧缓冲、socket —— 与「一个链路实例由一个线程 poll」的约定不冲突。
- *
- * 调用方：移植层的 mrpc_osal_ops.post 实现，在 worker 上下文里跑完
- * 框架给的 fn(arg) 之后调用（此时 job 的 state 已经是 READY）。
- *
- * 失败（通道未启用 / socket 错误）一律忽略：唤醒只是优化，
- * 最差情况是退回「等 recv 超时再扫 job 池」，功能不受影响。
- */
-void minirpc_tcp_link_wake(minirpc_tcp_link *tl)
-{
-    if (tl == NULL || tl->wake_w < 0) {
-        return;
-    }
-    wake_channel_signal(tl->wake_w);
-}
-
-/*
- * 等「数据 socket 可读」**或**「被唤醒」。
- *
- * 返回：1 = 数据可读；2 = 被唤醒；0 = 超时；-1 = 出错。
- *
- * **唤醒优先于数据**：被唤醒时先返回（框架会立刻去扫 job 池发响应），
- * 数据留到下一轮再取。理由：
- *   - 响应延迟是异步路径的核心指标，唤醒信号不能被数据处理拖慢；
- *   - 数据留在 socket 缓冲里不会丢，下一轮 poll 自然取到；
- *   - 反过来若先取数据，而这一帧恰好是半包，recv_frame_view 会在内部
- *     继续循环等下一段 —— 这期间唤醒信号就被「顺带」消耗掉了，
- *     job 的响应会被拖到下一个 recv 超时才发出（500ms 级）。
- */
-static int wait_readable2(int fd, int wake_fd, uint32_t timeout_ms)
+static int wait_readable(int fd, uint32_t timeout_ms)
 {
     fd_set rfds;
     struct timeval tv;
     int rc;
-    int maxfd = fd;
 
     FD_ZERO(&rfds);
     FD_SET(fd, &rfds);
-    if (wake_fd >= 0) {
-        FD_SET(wake_fd, &rfds);
-        if (wake_fd > maxfd) {
-            maxfd = wake_fd;
-        }
-    }
 
     tv.tv_sec = (long)(timeout_ms / 1000u);
     tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
@@ -492,7 +320,7 @@ static int wait_readable2(int fd, int wake_fd, uint32_t timeout_ms)
 #if defined(_WIN32) || defined(_WIN64)
     rc = select(0, &rfds, NULL, NULL, &tv);
 #else
-    rc = select(maxfd + 1, &rfds, NULL, NULL, &tv);
+    rc = select(fd + 1, &rfds, NULL, NULL, &tv);
 #endif
     if (rc < 0) {
         return -1;
@@ -500,14 +328,7 @@ static int wait_readable2(int fd, int wake_fd, uint32_t timeout_ms)
     if (rc == 0) {
         return 0;
     }
-    if (wake_fd >= 0 && FD_ISSET(wake_fd, &rfds)) {
-        (void)wake_channel_drain(wake_fd);
-        return 2;
-    }
-    if (FD_ISSET(fd, &rfds)) {
-        return 1;
-    }
-    return 0;
+    return FD_ISSET(fd, &rfds) ? 1 : 0;
 }
 
 /*
@@ -583,27 +404,14 @@ static int tcp_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
          * 先等可读（有界！），再 recv。
          * 直接 recv 在非阻塞 socket 上会立刻返回 EWOULDBLOCK，
          * 那会导致忙等把 CPU 烧满。
-         *
-         * 等的是**两个** fd：数据 socket + 适配层的唤醒通道。
-         * 被唤醒（返回值 2）说明「有后台任务跑完了」——
-         * 此时链路本身可能一帧都没有，但框架必须立刻回到
-         * 「扫 job 池」那一步把响应发出去，等下一轮 recv 超时就是白等。
          */
         {
-            int wr = wait_readable2(tl->fd, tl->wake_r, tl->recv_timeout_ms);
+            int wr = wait_readable(tl->fd, tl->recv_timeout_ms);
             if (wr < 0) {
                 return MRPC_ERR_DISPATCH;
             }
-            if (wr == 2) {
-                /*
-                 * 被唤醒：唤醒字节已在 wait_readable2 里排空。
-                 * 返回 TIMEOUT 让框架去扫 job 池 —— 这一轮不取数据，
-                 * 数据留在 socket 缓冲里，下一轮 poll 自然取到（不会丢）。
-                 */
-                return MRPC_ERR_TIMEOUT;
-            }
             if (wr == 0) {
-                /* 超时：链路安静。按契约返回 TIMEOUT，poll 会继续扫 job 池。 */
+                /* 超时：链路安静。按契约返回 TIMEOUT，poll 会继续扫在途表。 */
                 return MRPC_ERR_TIMEOUT;
             }
         }
@@ -658,10 +466,21 @@ static void tcp_on_view_consumed(mrpc_link *link)
     /* TCP 链路的视图指向自有缓冲，无需归还任何资源 */
 }
 
+static int tcp_link_flush_tx(mrpc_link *link)
+{
+    minirpc_tcp_link *tl = (minirpc_tcp_link *)link->user;
+
+    if (tl == NULL) {
+        return MRPC_ERR_DISPATCH;
+    }
+    return tcp_flush_tx(tl);
+}
+
 static const mrpc_link_ops TCP_LINK_OPS = {
     tcp_send_frame,
     tcp_recv_frame_view,
-    tcp_on_view_consumed
+    tcp_on_view_consumed,
+    tcp_link_flush_tx
 };
 
 const mrpc_link_ops *minirpc_tcp_link_ops(void)
@@ -678,14 +497,6 @@ void minirpc_tcp_link_init(minirpc_tcp_link *tl, int fd)
     tl->link.user = tl;
     tl->fd = fd;
     tl->recv_timeout_ms = MRPC_TCP_RECV_TIMEOUT_MS;
-    /*
-     * 唤醒通道：默认视为「未启用」。
-     * 创建失败也保持 -1 —— 链路退化成「只等 socket 可读」，
-     * 功能正常（响应会晚最多一个 recv 超时），只是慢一点。
-     */
-    tl->wake_r = -1;
-    tl->wake_w = -1;
-    (void)wake_channel_create(&tl->wake_r, &tl->wake_w);
     mrpc_frame_parser_init(&tl->parser);
 }
 
@@ -694,7 +505,6 @@ void minirpc_tcp_link_close(minirpc_tcp_link *tl)
     if (tl == NULL) {
         return;
     }
-    wake_channel_destroy(&tl->wake_r, &tl->wake_w);
     if (tl->fd >= 0) {
         MRPC_TCP_CLOSE(tl->fd);
         tl->fd = -1;

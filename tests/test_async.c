@@ -1,27 +1,35 @@
 /*
- * minirpc - 并行调用异步化回归测试
+ * minirpc - 异步 job 池回归测试（全局 MQ + 固定 worker 池架构）
  *
- * 覆盖设计契约（docs/并行调用异步化设计.md）§9.2 的 T1–T15 全部用例。
+ * 依据：docs/异步job池设计契约v1.md。
  *
  * 测试模型
  * ------------------------------------------------------------------
- * 全部用例在**单线程**下跑：
+ * 全部用例在**单线程**下跑，用 OSAL 的**手动模式**：
  *
- *     框架 poll → 手动 drain 假 OSAL → 再 poll
+ *     框架 poll（收帧 / 分发 / 投递） → mrpc_async_step()（取件执行）
+ *
+ * 手动模式：mrpc_async_pool_init() 传入的 osal->spawn_workers == NULL，
+ * 框架就只往全局队列里塞元素，由测试代码用 mrpc_async_step() 逐个取出执行。
  *
  * **不创建真线程、不用 sleep、不依赖竞态检测**。
- * 异步路径的绝大多数逻辑（job 分配、状态机、回包时机、超时、背压）
+ * 异步路径的绝大多数逻辑（投递、判权、回包时机、超时、背压、槽位回收）
  * 都能在无线程环境下被完整验证 —— 这正是 OSAL 选 vtable 注入的主要收益。
  *
+ * 真实并发（真线程 + 真 TCP + 竞态检测）由 tests/test_concurrent_tcp.c 覆盖，
+ * 那份用例跑在 ASAN/TSAN 门禁下。
+ *
  * 编译：
- *   gcc -std=c99 -Wall -Wextra -DMRPC_ENABLE_ASYNC=1 -Iinclude \
+ *   gcc -std=c99 -Wall -Wextra -DMRPC_ENABLE_ASYNC=1 -Iinclude -Isrc \
  *       tests/test_async.c src/minirpc.c src/minirpc_async.c \
  *       src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
  *       -o build/test_async
  */
 
 #include "minirpc.h"
+#include "minirpc_async.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -90,9 +98,9 @@ static int test_encode(const void *result, uint8_t *buf, uint16_t cap, uint16_t 
 }
 
 /*
- * impl 调用记录：用来观察「哪个方法先被执行」「是否被并发投递」。
+ * impl 调用记录：用来观察「哪个方法被执行」「执行了几次」。
  */
-#define IMPL_LOG_MAX 16
+#define IMPL_LOG_MAX 32
 static uint16_t g_impl_log[IMPL_LOG_MAX];
 static int g_impl_log_count = 0;
 
@@ -221,8 +229,8 @@ typedef struct {
     pipe_t *tx; /* 本端发出的字节流向对端的 rx */
     pipe_t *rx; /* 本端收到的字节 */
     int sent_count;
-    uint8_t sent[8][MRPC_MAX_FRAME_SIZE];
-    uint16_t sent_len[8];
+    uint8_t sent[16][MRPC_MAX_FRAME_SIZE];
+    uint16_t sent_len[16];
 } test_link_t;
 
 static void pipe_push(pipe_t *p, const uint8_t *data, size_t len)
@@ -273,7 +281,7 @@ static int test_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
 {
     test_link_t *tl = (test_link_t *)link->user;
     pipe_push(tl->tx, frame, len);
-    if (tl->sent_count < 8) {
+    if (tl->sent_count < 16) {
         memcpy(tl->sent[tl->sent_count], frame, len);
         tl->sent_len[tl->sent_count] = len;
     }
@@ -294,113 +302,122 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
     test_recv_frame_view,
-    NULL
+    NULL,
+    NULL /* flush_tx：内存链路没有内部待发缓冲 */
 };
 
-/* ------------------------------------------------------------ 假 OSAL */
+/* ------------------------------------------------------------ 手动模式 OSAL */
 
 /*
- * 假 OSAL（设计契约 §9.1）。
- *
- * post 把任务塞进一个 FIFO，测试代码手动 drain ——
- * 于是异步路径的测试是**单线程、确定性、可复现**的。
+ * OSAL v2 的手动模式实现：
+ *   - lock/unlock：空实现（单线程测试，本就没有并发）
+ *   - spawn_workers：NULL → 框架进入手动模式，元素只入队，
+ *     由测试代码调 mrpc_async_step() 逐个取出执行
+ *   - notify_post：计数（用于观察「入队了几次」）
+ *   - notify_wait：手动模式不会被调用，返回超时即可
  */
 typedef struct {
-    void (*fns[16])(void *);
-    void *args[16];
-    int head, tail; /* FIFO */
     int post_count;
-    int post_fail; /* 置 1 让 post 失败，测背压 */
+    int wait_count;
+} manual_osal;
 
-    /* 扩展字段：逆序 drain（模拟多个 job 乱序完成） */
-    int reverse;
-    int drain_count;
-} fake_osal;
+/*
+ * OSAL 上下文必须是**静态**的：全局池是单例，它会一直持有 osal_user 指针。
+ * 若把指针指向某个用例的栈对象，用例返回后就是悬垂指针（UAF）。
+ */
+static manual_osal g_manual_osal;
 
-static int fake_post(void *user, void (*fn)(void *), void *arg)
+static void manual_lock(void *user)
 {
-    fake_osal *fo = (fake_osal *)user;
+    (void)user;
+}
 
-    if (fo->post_fail) {
-        return MRPC_ERR_NO_SPACE;
-    }
-    if (fo->tail - fo->head >= (int)(sizeof(fo->fns) / sizeof(fo->fns[0]))) {
-        return MRPC_ERR_NO_SPACE;
-    }
-    fo->fns[fo->tail] = fn;
-    fo->args[fo->tail] = arg;
-    fo->tail++;
-    fo->post_count++;
+static void manual_unlock(void *user)
+{
+    (void)user;
+}
+
+static int manual_post(void *user)
+{
+    manual_osal *m = (manual_osal *)user;
+    m->post_count++;
     return MRPC_OK;
 }
 
-static void fake_lock(void *user)
+static int manual_wait(void *user, uint32_t timeout_ms)
 {
-    (void)user;
+    manual_osal *m = (manual_osal *)user;
+    (void)timeout_ms;
+    m->wait_count++;
+    return MRPC_ERR_TIMEOUT;
 }
 
-static void fake_unlock(void *user)
-{
-    (void)user;
-}
-
-static const mrpc_osal_ops FAKE_OSAL = {
-    fake_post,
-    fake_lock,
-    fake_unlock
+static const mrpc_osal_ops MANUAL_OSAL = {
+    manual_lock,
+    manual_unlock,
+    NULL, /* spawn_workers == NULL → 手动模式 */
+    manual_post,
+    manual_wait
 };
-
-/* 手动 drain：按 FIFO（或逆序）把排队的任务跑掉，返回执行了几个 */
-static int fake_osal_drain(fake_osal *fo)
-{
-    int n = 0;
-
-    if (fo->reverse) {
-        while (fo->tail > fo->head) {
-            fo->tail--;
-            fo->fns[fo->tail](fo->args[fo->tail]);
-            n++;
-        }
-    } else {
-        while (fo->head < fo->tail) {
-            fo->fns[fo->head](fo->args[fo->head]);
-            fo->head++;
-            n++;
-        }
-    }
-    fo->drain_count += n;
-    return n;
-}
 
 /* ------------------------------------------------------------ 测试脚手架 */
 
+#define FIX_MAX_EP 8
+
 typedef struct {
-    mrpc_endpoint server;
-    mrpc_link server_link;
-    test_link_t server_side;
-    pipe_t client_to_server;
-    pipe_t server_to_client;
-    fake_osal fo;
+    mrpc_endpoint ep;
+    mrpc_link link;
+    test_link_t side;
+    pipe_t rx; /* 对端 → 本端 */
+    pipe_t tx; /* 本端 → 对端 */
+} test_ep;
+
+typedef struct {
+    test_ep e[FIX_MAX_EP];
+    int n;
 } fixture;
 
-static void fixture_setup(fixture *f, int inject_osal)
+static void fixture_setup(fixture *f, int n_ep)
 {
+    static const char *names[FIX_MAX_EP] = { "ep0", "ep1", "ep2", "ep3",
+                                             "ep4", "ep5", "ep6", "ep7" };
+    int i;
+
     memset(f, 0, sizeof(*f));
+    f->n = (n_ep > FIX_MAX_EP) ? FIX_MAX_EP : n_ep;
 
-    f->server_side.tx = &f->server_to_client;
-    f->server_side.rx = &f->client_to_server;
-    f->server_link.user = &f->server_side;
-
-    mrpc_endpoint_init(&f->server, "server", &f->server_link, &TEST_OPS);
-
-    if (inject_osal) {
-        mrpc_endpoint_set_osal(&f->server, &FAKE_OSAL);
-        mrpc_endpoint_set_osal_user(&f->server, &f->fo);
+    for (i = 0; i < f->n; ++i) {
+        f->e[i].side.tx = &f->e[i].tx;
+        f->e[i].side.rx = &f->e[i].rx;
+        f->e[i].link.user = &f->e[i].side;
+        mrpc_endpoint_init(&f->e[i].ep, names[i], &f->e[i].link, &TEST_OPS);
     }
 }
 
-/* 造一个请求帧塞进服务端的收件箱 */
-static void push_request(fixture *f, uint16_t method_id, uint16_t req_id, uint32_t value,
+/*
+ * 池生命周期。
+ *
+ * 全局池是**单例**：每个用例必须自己 reset，
+ * 否则上一个用例留下的 ready 状态会污染下一个用例。
+ *
+ * 注意手动模式的 OSAL 上下文是**静态**的（g_manual_osal）：
+ * 全局池会一直持有 osal_user 指针，指向栈对象就是 UAF。
+ */
+static void pool_reset(void)
+{
+    mrpc_async_pool_shutdown(); /* ready = 0，清空队列 */
+}
+
+static void pool_enter_manual(void)
+{
+    pool_reset();
+    memset(&g_manual_osal, 0, sizeof(g_manual_osal));
+    CHECK(mrpc_async_pool_init(&MANUAL_OSAL, &g_manual_osal) == MRPC_OK, "手动模式池应初始化成功");
+    CHECK(mrpc_async_pool_ready() == 1, "池应就绪");
+}
+
+/* 造一个请求帧塞进端点的收件箱 */
+static void push_request(fixture *f, int ep_idx, uint16_t method_id, uint16_t req_id, uint32_t value,
                          mrpc_msg_type type)
 {
     uint8_t payload[4];
@@ -413,10 +430,10 @@ static void push_request(fixture *f, uint16_t method_id, uint16_t req_id, uint32
 
     size_t n = mrpc_frame_build_ex(frame, sizeof(frame), method_id, req_id, type, 0u, payload,
                                    (type == MRPC_MSG_REQUEST) ? 4u : 0u);
-    pipe_push(&f->client_to_server, frame, n);
+    pipe_push(&f->e[ep_idx].rx, frame, n);
 }
 
-/* 解析服务端发出的第 idx 帧 */
+/* 解析端点发出的第 idx 帧 */
 typedef struct {
     uint16_t method_id;
     uint16_t req_id;
@@ -426,13 +443,15 @@ typedef struct {
     uint8_t payload[MRPC_MAX_FRAME_SIZE];
 } frame_info;
 
-static int sent_frame(const fixture *f, int idx, frame_info *out)
+static int sent_frame(const fixture *f, int ep_idx, int idx, frame_info *out)
 {
-    if (idx < 0 || idx >= f->server_side.sent_count || idx >= 8) {
+    const test_link_t *tl = &f->e[ep_idx].side;
+
+    if (idx < 0 || idx >= tl->sent_count || idx >= 16) {
         return 0;
     }
-    const uint8_t *frame = f->server_side.sent[idx];
-    uint16_t frame_len = f->server_side.sent_len[idx];
+    const uint8_t *frame = tl->sent[idx];
+    uint16_t frame_len = tl->sent_len[idx];
     mrpc_msg_type type;
     uint16_t method_id = 0;
     uint16_t req_id = 0;
@@ -474,32 +493,16 @@ static uint32_t payload_u32(const frame_info *info)
            ((uint32_t)info->payload[2] << 16) | ((uint32_t)info->payload[3] << 24);
 }
 
-/* 统计 job 池里各状态的槽位数 */
-static void job_pool_stats(const fixture *f, int *free_cnt, int *busy_cnt, uint8_t *first_state)
+/* 端点在途表里处于某状态的槽位数 */
+static int flight_count_state(const fixture *f, int ep_idx, uint8_t state)
 {
-    int fc = 0;
-    int bc = 0;
-    uint8_t st = MRPC_ASYNC_FREE;
-
-    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
-        if (f->server.jobs[i].state == MRPC_ASYNC_FREE) {
-            fc++;
-        } else {
-            bc++;
-            if (st == MRPC_ASYNC_FREE) {
-                st = f->server.jobs[i].state;
-            }
+    int n = 0;
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        if (f->e[ep_idx].ep.async.flights[i].state == state) {
+            n++;
         }
     }
-    if (free_cnt != NULL) {
-        *free_cnt = fc;
-    }
-    if (busy_cnt != NULL) {
-        *busy_cnt = bc;
-    }
-    if (first_state != NULL) {
-        *first_state = st;
-    }
+    return n;
 }
 
 /* ------------------------------------------------------------ T1：同步 / 异步等价 */
@@ -511,41 +514,41 @@ static void test_t1_equivalence(void)
 {
     printf("\n=== T1 同步 / 异步响应帧逐字节相同 ===\n");
 
-    /* 同步版：端点不注入 OSAL → async 方法同步执行 */
+    /* 同步版：全局池未就绪 → async 方法同步执行 */
+    pool_reset();
     fixture s;
-    fixture_setup(&s, 0);
+    fixture_setup(&s, 1);
     impl_log_reset();
-    push_request(&s, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&s.server, NULL);
-    CHECK(s.server_side.sent_count == 1, "同步版应回一帧，得到 %d", s.server_side.sent_count);
-    CHECK(s.fo.post_count == 0, "同步版不该投递任务，得到 %d", s.fo.post_count);
+    push_request(&s, 0, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&s.e[0].ep, NULL);
+    CHECK(s.e[0].side.sent_count == 1, "同步版应回一帧，得到 %d", s.e[0].side.sent_count);
     CHECK(g_impl_log_count == 1, "同步版 impl 应被调用一次，得到 %d", g_impl_log_count);
 
-    /* 异步版：端点注入 OSAL → async 方法异步执行 */
+    /* 异步版：全局池就绪（手动模式）→ async 方法异步执行 */
     fixture a;
     fixture_setup(&a, 1);
+    pool_enter_manual();
     impl_log_reset();
-    push_request(&a, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&a.server, NULL);
-    CHECK(a.server_side.sent_count == 0, "异步版本轮**不应**回帧，得到 %d", a.server_side.sent_count);
-    CHECK(a.fo.post_count == 1, "异步版应投递一次任务，得到 %d", a.fo.post_count);
+    push_request(&a, 0, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&a.e[0].ep, NULL);
+    CHECK(a.e[0].side.sent_count == 0, "异步版本轮**不应**回帧，得到 %d", a.e[0].side.sent_count);
     CHECK(g_impl_log_count == 0, "异步版本轮 impl 不该被执行，得到 %d", g_impl_log_count);
+    CHECK(mrpc_async_queue_depth() == 1u, "队列里应有一个元素，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
 
-    CHECK(fake_osal_drain(&a.fo) == 1, "drain 应执行一个任务");
-    CHECK(g_impl_log_count == 1, "drain 后 impl 应被调用一次，得到 %d", g_impl_log_count);
-
-    mrpc_endpoint_poll(&a.server, NULL);
-    CHECK(a.server_side.sent_count == 1, "异步版应回一帧，得到 %d", a.server_side.sent_count);
+    CHECK(mrpc_async_step() == 1, "step 应执行一个元素");
+    CHECK(g_impl_log_count == 1, "step 后 impl 应被调用一次，得到 %d", g_impl_log_count);
+    CHECK(a.e[0].side.sent_count == 1, "异步版应回一帧，得到 %d", a.e[0].side.sent_count);
 
     /* 逐字节比较两个版本的响应帧 */
-    CHECK(s.server_side.sent_len[0] == a.server_side.sent_len[0],
-          "响应帧长度应相同：%u vs %u", (unsigned)s.server_side.sent_len[0],
-          (unsigned)a.server_side.sent_len[0]);
-    if (s.server_side.sent_len[0] == a.server_side.sent_len[0] && s.server_side.sent_count == 1 &&
-        a.server_side.sent_count == 1) {
-        CHECK(memcmp(s.server_side.sent[0], a.server_side.sent[0], s.server_side.sent_len[0]) == 0,
+    CHECK(s.e[0].side.sent_len[0] == a.e[0].side.sent_len[0], "响应帧长度应相同：%u vs %u",
+          (unsigned)s.e[0].side.sent_len[0], (unsigned)a.e[0].side.sent_len[0]);
+    if (s.e[0].side.sent_len[0] == a.e[0].side.sent_len[0] && s.e[0].side.sent_count == 1 &&
+        a.e[0].side.sent_count == 1) {
+        CHECK(memcmp(s.e[0].side.sent[0], a.e[0].side.sent[0], s.e[0].side.sent_len[0]) == 0,
               "同步版与异步版的响应帧应逐字节相同");
     }
+    pool_reset();
 }
 
 /* ------------------------------------------------------------ T2：异步正常路径 */
@@ -556,27 +559,30 @@ static void test_t2_async_normal(void)
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
     impl_log_reset();
 
-    push_request(&f, MID_ASYNC, 11u, 0x01020304u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
+    push_request(&f, 0, MID_ASYNC, 11u, 0x01020304u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    CHECK(f.fo.post_count == 1, "async 方法应被投递，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == 0, "投递当轮不应回帧，得到 %d", f.server_side.sent_count);
-    CHECK(mrpc_endpoint_is_tracked(&f.server, 11u) == 1, "job 期间 req_id 应登记在 pending 表");
-    {
-        int busy = 0;
-        job_pool_stats(&f, NULL, &busy, NULL);
-        CHECK(busy == 1, "job 池应占用一个槽位，得到 %d", busy);
-    }
+    CHECK(g_manual_osal.post_count == 1, "入队应通知一次，得到 %d", g_manual_osal.post_count);
+    CHECK(f.e[0].side.sent_count == 0, "投递当轮不应回帧，得到 %d", f.e[0].side.sent_count);
+    CHECK(mrpc_async_queue_depth() == 1u, "队列深度应为 1，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED) == 1, "在途表应有一条 QUEUED");
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 1u, "端点未收敛数应为 1，得到 %u",
+          (unsigned)mrpc_async_endpoint_pending(&f.e[0].ep));
 
-    CHECK(fake_osal_drain(&f.fo) == 1, "drain 应执行一个任务");
-    mrpc_endpoint_poll(&f.server, NULL);
+    /* 异步请求不进 pending 表（flights[] 是唯一事实源） */
+    CHECK(mrpc_endpoint_is_tracked(&f.e[0].ep, 11u) == 0, "异步请求不应登记在 pending 表");
 
-    CHECK(f.server_side.sent_count == 1, "应回一帧响应，得到 %d", f.server_side.sent_count);
+    CHECK(mrpc_async_step() == 1, "step 应执行一个元素");
+    CHECK(mrpc_async_queue_depth() == 0u, "队列应已空，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    CHECK(f.e[0].side.sent_count == 1, "应回一帧响应，得到 %d", f.e[0].side.sent_count);
 
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析响应帧");
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析响应帧");
     CHECK(info.method_id == MID_ASYNC, "响应 method_id 应为 %u，得到 %u", (unsigned)MID_ASYNC,
           (unsigned)info.method_id);
     CHECK(info.req_id == 11u, "响应 req_id 应原样回传，得到 %u", (unsigned)info.req_id);
@@ -585,13 +591,11 @@ static void test_t2_async_normal(void)
     CHECK(payload_u32(&info) == 0x01020305u, "响应载荷应为 value+1，得到 %u",
           (unsigned)payload_u32(&info));
 
-    /* 回包后必须 untrack（否则 pending 槽位泄漏） */
-    CHECK(mrpc_endpoint_is_tracked(&f.server, 11u) == 0, "回包后 req_id 应从 pending 表注销");
-    {
-        int busy = 0;
-        job_pool_stats(&f, NULL, &busy, NULL);
-        CHECK(busy == 0, "回包后槽位应释放，得到 %d", busy);
-    }
+    /* 收敛：槽位进入终态，端点未收敛数归零 */
+    CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_DONE) == 1, "在途表应有一条 DONE");
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 0u, "端点应已收敛，得到 %u",
+          (unsigned)mrpc_async_endpoint_pending(&f.e[0].ep));
+    pool_reset();
 }
 
 /* ------------------------------------------------------------ T3：非 async 方法不受影响 */
@@ -602,392 +606,416 @@ static void test_t3_non_async_method(void)
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
     impl_log_reset();
 
-    push_request(&f, MID_SYNC, 3u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
+    push_request(&f, 0, MID_SYNC, 3u, 0x11223344u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    CHECK(f.fo.post_count == 0, "未标记方法不该被投递，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == 1, "未标记方法应同轮回帧，得到 %d", f.server_side.sent_count);
+    CHECK(g_manual_osal.post_count == 0, "未标记方法不该入队，得到 %d", g_manual_osal.post_count);
+    CHECK(f.e[0].side.sent_count == 1, "未标记方法应同轮回帧，得到 %d", f.e[0].side.sent_count);
     CHECK(g_impl_log_count == 1, "impl 应在 poll 内同步执行，得到 %d", g_impl_log_count);
+    CHECK(mrpc_async_queue_depth() == 0u, "队列应为空");
 
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析响应帧");
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析响应帧");
     CHECK(info.req_id == 3u, "req_id 应一致，得到 %u", (unsigned)info.req_id);
     CHECK(payload_u32(&info) == 0x11223345u, "载荷应为 value+1，得到 %u",
           (unsigned)payload_u32(&info));
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T4：降级路径（无 OSAL） */
+/* ------------------------------------------------------------ T4：降级路径（池未就绪） */
 
-static void test_t4_degrade_without_osal(void)
+static void test_t4_degrade_without_pool(void)
 {
-    printf("\n=== T4 未注入 OSAL 时 async 方法同步执行 ===\n");
-
-    fixture f;
-    fixture_setup(&f, 0); /* 不注入 OSAL */
-    impl_log_reset();
-
-    push_request(&f, MID_ASYNC, 5u, 0x0A0B0C0Du, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-
-    CHECK(f.server_side.sent_count == 1, "降级路径应同轮回帧，得到 %d", f.server_side.sent_count);
-    CHECK(g_impl_log_count == 1, "降级路径 impl 应同步执行，得到 %d", g_impl_log_count);
-
-    frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析响应帧");
-    CHECK(info.req_id == 5u, "req_id 应一致");
-    CHECK(payload_u32(&info) == 0x0A0B0C0Eu, "载荷应为 value+1，得到 %u",
-          (unsigned)payload_u32(&info));
-
-    /* 降级路径的响应必须与异步路径逐字节相同（T1 已对比，这里再确认形状） */
-    fixture a;
-    fixture_setup(&a, 1);
-    push_request(&a, MID_ASYNC, 5u, 0x0A0B0C0Du, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&a.server, NULL);
-    fake_osal_drain(&a.fo);
-    mrpc_endpoint_poll(&a.server, NULL);
-    frame_info info2;
-    CHECK(sent_frame(&a, 0, &info2) == 1, "异步版应能解析响应帧");
-    CHECK(info2.payload_len == info.payload_len, "两侧载荷长度应相同");
-    if (info.payload_len == info2.payload_len) {
-        CHECK(memcmp(info.payload, info2.payload, info.payload_len) == 0,
-              "降级路径与异步路径的载荷应逐字节相同");
-    }
-}
-
-/* ------------------------------------------------------------ T5：job 池满背压 */
-
-static void test_t5_pool_full(void)
-{
-    printf("\n=== T5 job 池满 → NO_SPACE 背压 ===\n");
+    printf("\n=== T4 全局池未就绪时 async 方法同步执行 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_reset(); /* 不初始化池 → ready == 0 */
+    impl_log_reset();
 
-    /* 填满 job 池（一个都不 drain） */
-    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
-        push_request(&f, MID_ASYNC, (uint16_t)(100u + i), 0x1000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.server, NULL);
-    }
-    CHECK(f.fo.post_count == (int)MRPC_MAX_ASYNC_JOBS, "应投递满池任务，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == 0, "池满前不应有回帧，得到 %d", f.server_side.sent_count);
+    push_request(&f, 0, MID_ASYNC, 5u, 0x0A0B0C0Du, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    /* 再来一个 → 必须回 NO_SPACE，不静默丢弃 */
-    push_request(&f, MID_ASYNC, 200u, 0x2000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
+    CHECK(f.e[0].side.sent_count == 1, "降级路径应同轮回帧，得到 %d", f.e[0].side.sent_count);
+    CHECK(g_impl_log_count == 1, "降级路径 impl 应同步执行，得到 %d", g_impl_log_count);
 
-    CHECK(f.server_side.sent_count == 1, "池满应回一帧错误，得到 %d", f.server_side.sent_count);
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析错误帧");
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析响应帧");
+    CHECK(info.req_id == 5u, "req_id 应一致");
+    CHECK(payload_u32(&info) == 0x0A0B0C0Eu, "载荷应为 value+1，得到 %u",
+          (unsigned)payload_u32(&info));
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T5：端点配额背压 */
+
+/*
+ * T5：每端点在途配额 q = MRPC_ASYNC_MAX_INFLIGHT。
+ * 超过配额的请求必须回 NO_SPACE，且**不静默丢弃**。
+ */
+static void test_t5_endpoint_quota(void)
+{
+    printf("\n=== T5 端点在途配额超限 → NO_SPACE 背压 ===\n");
+
+    fixture f;
+    fixture_setup(&f, 1);
+    pool_enter_manual();
+
+    /* 填满本端点的在途配额 */
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        push_request(&f, 0, MID_ASYNC, (uint16_t)(100u + i), 0x1000u + i, MRPC_MSG_REQUEST);
+        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    }
+    CHECK(f.e[0].side.sent_count == 0, "配额未满前不应有回帧，得到 %d", f.e[0].side.sent_count);
+    CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MAX_INFLIGHT, "队列深度应为 q，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+
+    /* 再来一个 → 端点配额已满 */
+    push_request(&f, 0, MID_ASYNC, 200u, 0x2000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+
+    CHECK(f.e[0].side.sent_count == 1, "配额超限应回一帧错误，得到 %d", f.e[0].side.sent_count);
+    frame_info info;
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析错误帧");
     CHECK(info.type == (uint8_t)MRPC_MSG_ERROR, "应是 ERROR 帧，得到 %u", (unsigned)info.type);
     CHECK(error_code_of(&info) == MRPC_ERR_NO_SPACE, "错误码应为 NO_SPACE，得到 %d",
           error_code_of(&info));
     CHECK(info.req_id == 200u, "错误帧的 req_id 应一致，得到 %u", (unsigned)info.req_id);
 
-    /* 背压不应占用新槽位 */
-    int busy = 0;
-    job_pool_stats(&f, NULL, &busy, NULL);
-    CHECK(busy == (int)MRPC_MAX_ASYNC_JOBS, "槽位数应仍是池容量，得到 %d", busy);
+    /* 背压不应占用新槽位，也不应进队列 */
+    CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED) == (int)MRPC_ASYNC_MAX_INFLIGHT,
+          "在途条数应仍是 q，得到 %d", flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED));
+    CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MAX_INFLIGHT,
+          "队列深度不应增加，得到 %u", (unsigned)mrpc_async_queue_depth());
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T6：post 失败背压 */
+/* ------------------------------------------------------------ T6：全局队列背压 */
 
-static void test_t6_post_failure(void)
+/*
+ * T6：全局 MQ 深度 D。队列满 → NO_SPACE。
+ * 注意 D 与 M 解耦：D 可以大于 worker 数，也大于单端点配额 q，
+ * 所以要填满全局队列需要多个端点。
+ */
+static void test_t6_global_queue_full(void)
 {
-    printf("\n=== T6 OSAL post 失败 → NO_SPACE 且槽位 / req_id 正确回收 ===\n");
+    printf("\n=== T6 全局 MQ 满 → NO_SPACE 背压 ===\n");
+
+    /* 每个端点最多 q 条 → 需要 ceil(D/q) 个端点才能填满全局队列 */
+    int ep_per_q = (int)MRPC_ASYNC_MAX_INFLIGHT;
+    int n_ep = ((int)MRPC_ASYNC_MQ_DEPTH + ep_per_q - 1) / ep_per_q;
+    if (n_ep > FIX_MAX_EP) {
+        n_ep = FIX_MAX_EP;
+    }
 
     fixture f;
-    fixture_setup(&f, 1);
-    f.fo.post_fail = 1;
+    fixture_setup(&f, n_ep);
+    pool_enter_manual();
 
-    push_request(&f, MID_ASYNC, 31u, 0x3000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
+    /* 填满全局队列 */
+    uint16_t rid = 1000;
+    for (int e = 0; e < n_ep; ++e) {
+        for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+            push_request(&f, e, MID_ASYNC, rid++, 0x3000u, MRPC_MSG_REQUEST);
+            mrpc_endpoint_poll(&f.e[e].ep, NULL);
+        }
+    }
+    CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MQ_DEPTH, "全局队列应被填满，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    CHECK(mrpc_async_queue_capacity() == (uint32_t)MRPC_ASYNC_MQ_DEPTH, "队列容量应为 D");
 
-    CHECK(f.server_side.sent_count == 1, "post 失败应回一帧错误，得到 %d", f.server_side.sent_count);
+    /* 再来一个（换一个端点，避开端点配额）→ 全局队列满 */
+    int last = n_ep - 1;
+    int before = f.e[last].side.sent_count;
+    push_request(&f, last, MID_ASYNC, rid++, 0x4000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[last].ep, NULL);
+
+    CHECK(f.e[last].side.sent_count == before + 1, "全局队列满应回一帧错误，得到 %d",
+          f.e[last].side.sent_count);
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析错误帧");
+    CHECK(sent_frame(&f, last, before, &info) == 1, "应能解析错误帧");
     CHECK(info.type == (uint8_t)MRPC_MSG_ERROR, "应是 ERROR 帧，得到 %u", (unsigned)info.type);
     CHECK(error_code_of(&info) == MRPC_ERR_NO_SPACE, "错误码应为 NO_SPACE，得到 %d",
           error_code_of(&info));
-    CHECK(f.fo.post_count == 0, "失败的投递不算成功投递，得到 %d", f.fo.post_count);
-
-    /* 槽位必须回收 */
-    int free_cnt = 0;
-    job_pool_stats(&f, &free_cnt, NULL, NULL);
-    CHECK(free_cnt == (int)MRPC_MAX_ASYNC_JOBS, "槽位应全部回收，空闲 %d", free_cnt);
-
-    /* req_id 必须回收（不能留在 pending 表里） */
-    CHECK(mrpc_endpoint_is_tracked(&f.server, 31u) == 0, "失败后 req_id 不应留在 pending 表");
-
-    /* 恢复正常后，同一个槽位应能再次使用 */
-    f.fo.post_fail = 0;
-    push_request(&f, MID_ASYNC, 32u, 0x3001u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.fo.post_count == 1, "恢复后应能投递，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == 1, "恢复后本轮不应回帧，得到 %d", f.server_side.sent_count);
+    CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MQ_DEPTH, "队列深度不应增加，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T7 / T8 / T9：超时 */
+/* ------------------------------------------------------------ T7：端点间隔离（公平性） */
 
 /*
- * T7：超过 deadline 回 MRPC_ERR_TIMEOUT（不是静默不回）。
+ * T7：端点 A 打满配额，**不影响**端点 B。
+ * 这是 q 存在的全部意义（全局 FIFO 没有隔离能力）。
  */
-static void test_t7_timeout_error_frame(void)
+static void test_t7_endpoint_isolation(void)
 {
-    printf("\n=== T7 超时回 MRPC_ERR_TIMEOUT 错误帧 ===\n");
+    printf("\n=== T7 端点之间的在途隔离 ===\n");
+
+    fixture f;
+    fixture_setup(&f, 2);
+    pool_enter_manual();
+
+    /* 端点 0 打满配额 */
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        push_request(&f, 0, MID_ASYNC, (uint16_t)(300u + i), 0x5000u, MRPC_MSG_REQUEST);
+        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    }
+    /* 端点 0 再来一个 → 被拒 */
+    push_request(&f, 0, MID_ASYNC, 399u, 0x5000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == 1, "端点 0 应回一帧 NO_SPACE，得到 %d", f.e[0].side.sent_count);
+
+    /* 端点 1 完全不受影响 */
+    push_request(&f, 1, MID_ASYNC, 400u, 0x6000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[1].ep, NULL);
+    CHECK(f.e[1].side.sent_count == 0, "端点 1 不该被端点 0 拖累，得到 %d", f.e[1].side.sent_count);
+    CHECK(mrpc_async_queue_depth() == (uint32_t)(MRPC_ASYNC_MAX_INFLIGHT + 1u),
+          "端点 1 的请求应已入队，队列深度 %u",
+          (unsigned)mrpc_async_queue_depth());
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T8：超时回错误帧 */
+
+/*
+ * T8：超过 deadline 回 MRPC_ERR_TIMEOUT（不是静默不回）。
+ */
+static void test_t8_timeout_error_frame(void)
+{
+    printf("\n=== T8 超时回 MRPC_ERR_TIMEOUT 错误帧 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
-    mrpc_endpoint_set_async_timeout(&f.server, 100u);
+    pool_enter_manual();
+    mrpc_endpoint_set_async_timeout(&f.e[0].ep, 100u);
 
-    push_request(&f, MID_ASYNC, 41u, 0x4000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.fo.post_count == 1, "应已投递，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == 0, "未超时前不应回帧，得到 %d", f.server_side.sent_count);
+    push_request(&f, 0, MID_ASYNC, 41u, 0x4000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == 0, "未超时前不应回帧，得到 %d", f.e[0].side.sent_count);
 
     /* 时钟推进过截止时刻（worker 仍未执行） */
-    mrpc_endpoint_set_time(&f.server, 1000u);
-    mrpc_endpoint_poll(&f.server, NULL);
+    mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    CHECK(f.server_side.sent_count == 1, "超时必须回一帧错误，得到 %d", f.server_side.sent_count);
+    CHECK(f.e[0].side.sent_count == 1, "超时必须回一帧错误，得到 %d", f.e[0].side.sent_count);
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析错误帧");
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析错误帧");
     CHECK(info.type == (uint8_t)MRPC_MSG_ERROR, "应是 ERROR 帧，得到 %u", (unsigned)info.type);
     CHECK(error_code_of(&info) == MRPC_ERR_TIMEOUT, "错误码应为 TIMEOUT，得到 %d",
           error_code_of(&info));
     CHECK(info.req_id == 41u, "错误帧的 req_id 应一致，得到 %u", (unsigned)info.req_id);
     CHECK(info.method_id == MID_ASYNC, "错误帧的 method_id 应一致，得到 %u",
           (unsigned)info.method_id);
-
-    /* 超时后必须 untrack（req_id 释放） */
-    CHECK(mrpc_endpoint_is_tracked(&f.server, 41u) == 0, "超时后 req_id 应从 pending 表注销");
-
-    /* 槽位状态应为 TIMEOUT（不是 FREE） */
-    uint8_t st = MRPC_ASYNC_FREE;
-    job_pool_stats(&f, NULL, NULL, &st);
-    CHECK(st == MRPC_ASYNC_TIMEOUT, "超时后槽位状态应为 TIMEOUT，得到 %u", (unsigned)st);
+    pool_reset();
 }
 
+/* ------------------------------------------------------------ T9：超时从入队起算 */
+
 /*
- * T8：超时后 worker 未结束前，槽位**不能**被复用（防内存踩踏）。
+ * T9：超时预算从**入队时刻**起算（2026-12-07 拍板）。
+ *
+ * 判定方法：入队时把端点时钟拨到 t0，deadline = t0 + timeout。
+ * 然后**不执行 worker**，只把时钟拨到 t0 + timeout + 1 → 立刻判超时。
+ *
+ * 如果超时是「从执行开始起算」，这个用例就抓不到（worker 还没跑过）。
  */
-static void test_t8_slot_not_reused(void)
+static void test_t9_timeout_from_enqueue(void)
 {
-    printf("\n=== T8 超时后槽位不提前释放 ===\n");
+    printf("\n=== T9 超时从入队时刻起算 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
-    mrpc_endpoint_set_async_timeout(&f.server, 100u);
+    pool_enter_manual();
+    mrpc_endpoint_set_async_timeout(&f.e[0].ep, 100u);
 
-    /* 先把 job 池填满（一个都不 drain） */
-    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
-        push_request(&f, MID_ASYNC, (uint16_t)(50u + i), 0x5000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.server, NULL);
-    }
-    CHECK(f.fo.post_count == (int)MRPC_MAX_ASYNC_JOBS, "应投递满池任务，得到 %d", f.fo.post_count);
+    /* 入队时刻 t0 = 1000 */
+    mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
+    push_request(&f, 0, MID_ASYNC, 51u, 0x6000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(mrpc_async_queue_depth() == 1u, "请求应已入队");
 
-    /* 全部判超时（worker 都还没跑） */
-    mrpc_endpoint_set_time(&f.server, 1000u);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.server_side.sent_count == (int)MRPC_MAX_ASYNC_JOBS, "每个超时的 job 都应回一帧错误，得到 %d",
-          f.server_side.sent_count);
+    /* t0 + 99：还没到期 */
+    mrpc_endpoint_set_time(&f.e[0].ep, 1099u);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == 0, "未到期不应回帧，得到 %d", f.e[0].side.sent_count);
 
-    for (int i = 0; i < (int)MRPC_MAX_ASYNC_JOBS; ++i) {
-        frame_info info;
-        CHECK(sent_frame(&f, i, &info) == 1, "应能解析第 %d 帧", i);
-        CHECK(error_code_of(&info) == MRPC_ERR_TIMEOUT, "第 %d 帧错误码应为 TIMEOUT，得到 %d", i,
-              error_code_of(&info));
-    }
-
-    /* 槽位仍被占用 → 新请求必须背压 NO_SPACE */
-    push_request(&f, MID_ASYNC, 59u, 0x5009u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.server_side.sent_count == (int)MRPC_MAX_ASYNC_JOBS + 1, "池满应再回一帧错误，得到 %d",
-          f.server_side.sent_count);
+    /* t0 + 100：到期 —— 排队等待时间计入超时预算 */
+    mrpc_endpoint_set_time(&f.e[0].ep, 1100u);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == 1, "到期必须回一帧错误，得到 %d", f.e[0].side.sent_count);
 
     frame_info info;
-    CHECK(sent_frame(&f, (int)MRPC_MAX_ASYNC_JOBS, &info) == 1, "应能解析最后一帧");
-    CHECK(info.type == (uint8_t)MRPC_MSG_ERROR, "应是 ERROR 帧，得到 %u", (unsigned)info.type);
-    CHECK(error_code_of(&info) == MRPC_ERR_NO_SPACE, "错误码应为 NO_SPACE，得到 %d",
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析错误帧");
+    CHECK(error_code_of(&info) == MRPC_ERR_TIMEOUT, "错误码应为 TIMEOUT，得到 %d",
           error_code_of(&info));
-
-    /* 槽位确实还被占着（超时 ≠ 槽位可用） */
-    int busy = 0;
-    job_pool_stats(&f, NULL, &busy, NULL);
-    CHECK(busy == (int)MRPC_MAX_ASYNC_JOBS, "超时的槽位仍应被占用，得到 %d", busy);
-
-    /* 超时的槽位状态是 TIMEOUT，且 worker 还没收尾（worker_done == 0） */
-    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
-        CHECK(f.server.jobs[i].state == MRPC_ASYNC_TIMEOUT, "槽位 %u 状态应为 TIMEOUT，得到 %u",
-              (unsigned)i, (unsigned)f.server.jobs[i].state);
-        CHECK(f.server.jobs[i].worker_done == 0u, "槽位 %u 的 worker 还没收尾", (unsigned)i);
-    }
+    pool_reset();
 }
+
+/* ------------------------------------------------------------ T10：超时判权后不补发 */
 
 /*
- * T9：worker 最终结束后槽位释放，且**不重复回包**。
+ * T10（INV-1）：超时判权成功后，迟到的 worker **不得**再回一帧。
+ * 同时验证：被超时回收的元素在 worker 取件时会被安全丢弃（不执行 impl）。
  */
-static void test_t9_release_after_worker_done(void)
+static void test_t10_no_double_reply(void)
 {
-    printf("\n=== T9 超时后 worker 收尾 → 释放槽位且不重复回包 ===\n");
+    printf("\n=== T10 超时判权后 worker 不补发 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
-    mrpc_endpoint_set_async_timeout(&f.server, 100u);
+    pool_enter_manual();
+    mrpc_endpoint_set_async_timeout(&f.e[0].ep, 100u);
+    impl_log_reset();
 
-    /* 填满 job 池 */
-    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
-        push_request(&f, MID_ASYNC, (uint16_t)(60u + i), 0x6000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.server, NULL);
-    }
+    push_request(&f, 0, MID_ASYNC, 61u, 0x7000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    /* 全部判超时 */
-    mrpc_endpoint_set_time(&f.server, 1000u);
-    mrpc_endpoint_poll(&f.server, NULL);
-    int frames_after_timeout = f.server_side.sent_count;
-    CHECK(frames_after_timeout == (int)MRPC_MAX_ASYNC_JOBS, "超时各回一帧，得到 %d",
-          frames_after_timeout);
+    /* 判超时 */
+    mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == 1, "超时回一帧错误，得到 %d", f.e[0].side.sent_count);
 
-    /* worker 收尾 */
-    CHECK(fake_osal_drain(&f.fo) == (int)MRPC_MAX_ASYNC_JOBS, "drain 应执行全部任务");
+    /* worker 迟到：取件执行 */
+    CHECK(mrpc_async_step() == 1, "step 应取到那个元素");
+    CHECK(g_impl_log_count == 0, "已超时的元素不该再执行 impl，得到 %d", g_impl_log_count);
+    CHECK(f.e[0].side.sent_count == 1, "不应补发第二帧，得到 %d", f.e[0].side.sent_count);
 
-    /* 这一轮：槽位释放，但**不再回包**（超时已回过） */
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.server_side.sent_count == frames_after_timeout, "worker 收尾后不应重复回包，得到 %d",
-          f.server_side.sent_count);
-
-    int free_cnt = 0;
-    job_pool_stats(&f, &free_cnt, NULL, NULL);
-    CHECK(free_cnt == (int)MRPC_MAX_ASYNC_JOBS, "worker 收尾后槽位应释放，空闲 %d", free_cnt);
-
-    /* 槽位可用了：新请求应被接受 */
-    push_request(&f, MID_ASYNC, 69u, 0x6009u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.fo.post_count == (int)MRPC_MAX_ASYNC_JOBS + 1, "新请求应被投递，得到 %d", f.fo.post_count);
-    CHECK(f.server_side.sent_count == frames_after_timeout, "新请求当轮不应回帧，得到 %d",
-          f.server_side.sent_count);
+    /* 端点已收敛（引用已释放） */
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 0u, "端点应已收敛，得到 %u",
+          (unsigned)mrpc_async_endpoint_pending(&f.e[0].ep));
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T10：req_id 唯一 */
+/* ------------------------------------------------------------ T11：req_id 唯一 */
 
-static void test_t10_req_id_unique(void)
+static void test_t11_req_id_unique(void)
 {
-    printf("\n=== T10 异步 job 期间 req_id 不撞号 ===\n");
+    printf("\n=== T11 异步在途期间 req_id 不撞号 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
 
-    push_request(&f, MID_ASYNC, 71u, 0x7000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-
-    /* job 的 req_id 已登记在 pending 表 → 分配器必须避开它 */
-    CHECK(mrpc_endpoint_is_tracked(&f.server, 71u) == 1, "job 的 req_id 应在 pending 表里");
+    push_request(&f, 0, MID_ASYNC, 71u, 0x7000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED) == 1, "在途表应有一条 QUEUED");
 
     /* 把分配游标拨到该 req_id 上：分配器必须跳过它 */
-    f.server.next_req_id = 71u;
-    uint16_t rid = mrpc_endpoint_alloc_req_id(&f.server);
+    f.e[0].ep.next_req_id = 71u;
+    uint16_t rid = mrpc_endpoint_alloc_req_id(&f.e[0].ep);
     CHECK(rid != 0u, "应能分配出 req_id");
-    CHECK(rid != 71u, "分配器必须避开在途异步 job 的 req_id 71，得到 %u", (unsigned)rid);
+    CHECK(rid != 71u, "分配器必须避开在途异步请求的 req_id 71，得到 %u", (unsigned)rid);
 
-    /* 再拨一次，仍不能撞号 */
-    f.server.next_req_id = 71u;
-    rid = mrpc_endpoint_alloc_req_id(&f.server);
+    f.e[0].ep.next_req_id = 71u;
+    rid = mrpc_endpoint_alloc_req_id(&f.e[0].ep);
     CHECK(rid != 71u, "分配器必须持续避开 req_id 71，得到 %u", (unsigned)rid);
+
+    /* 请求完成后 req_id 应可复用 */
+    mrpc_async_step();
+    f.e[0].ep.next_req_id = 71u;
+    rid = mrpc_endpoint_alloc_req_id(&f.e[0].ep);
+    CHECK(rid == 71u, "请求完成后 req_id 应可复用，得到 %u", (unsigned)rid);
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T11：响应可乱序 */
+/* ------------------------------------------------------------ T12：响应按 req_id 配对 */
 
-static void test_t11_out_of_order(void)
+/*
+ * T12：多个请求的响应必须按各自的 req_id 与载荷配对（与完成顺序无关）。
+ */
+static void test_t12_req_id_pairing(void)
 {
-    printf("\n=== T11 多个 job 乱序完成，响应仍按 req_id 正确配对 ===\n");
+    printf("\n=== T12 响应按 req_id 正确配对 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
     impl_log_reset();
 
-    push_request(&f, MID_ASYNC, 81u, 0x11110000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    push_request(&f, MID_ASYNC, 82u, 0x22220000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.fo.post_count == 2, "应投递两个任务，得到 %d", f.fo.post_count);
+    push_request(&f, 0, MID_ASYNC, 81u, 0x11110000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    push_request(&f, 0, MID_ASYNC, 82u, 0x22220000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(mrpc_async_queue_depth() == 2u, "两个请求都应入队");
 
-    /* 逆序 drain：第二个 job 先完成 */
-    f.fo.reverse = 1;
-    CHECK(fake_osal_drain(&f.fo) == 2, "drain 应执行两个任务");
+    CHECK(mrpc_async_step() == 1, "step 应执行一个");
+    CHECK(mrpc_async_step() == 1, "step 应再执行一个");
     CHECK(g_impl_log_count == 2, "两个 impl 都应执行，得到 %d", g_impl_log_count);
+    CHECK(f.e[0].side.sent_count == 2, "应回两帧响应，得到 %d", f.e[0].side.sent_count);
 
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.server_side.sent_count == 2, "应回两帧响应，得到 %d", f.server_side.sent_count);
-
-    /* 每个 req_id 的响应内容必须与自己的请求对应（与完成顺序无关） */
     frame_info info0;
     frame_info info1;
-    CHECK(sent_frame(&f, 0, &info0) == 1, "应能解析第 0 帧");
-    CHECK(sent_frame(&f, 1, &info1) == 1, "应能解析第 1 帧");
-
-    uint32_t expected0 = (info0.req_id == 81u) ? 0x11110001u : 0x22220001u;
-    uint32_t expected1 = (info1.req_id == 81u) ? 0x11110001u : 0x22220001u;
-    CHECK((info0.req_id == 81u || info0.req_id == 82u), "第 0 帧的 req_id 应属于两个 job 之一，得到 %u",
-          (unsigned)info0.req_id);
-    CHECK((info1.req_id == 81u || info1.req_id == 82u), "第 1 帧的 req_id 应属于两个 job 之一，得到 %u",
-          (unsigned)info1.req_id);
+    CHECK(sent_frame(&f, 0, 0, &info0) == 1, "应能解析第 0 帧");
+    CHECK(sent_frame(&f, 0, 1, &info1) == 1, "应能解析第 1 帧");
     CHECK(info0.req_id != info1.req_id, "两个响应的 req_id 不应相同");
-    CHECK(payload_u32(&info0) == expected0, "第 0 帧载荷应与 req_id 匹配，得到 %u",
-          (unsigned)payload_u32(&info0));
-    CHECK(payload_u32(&info1) == expected1, "第 1 帧载荷应与 req_id 匹配，得到 %u",
-          (unsigned)payload_u32(&info1));
+
+    /* 每个响应的载荷必须与自己 req_id 对应的请求一致 */
+    for (int i = 0; i < 2; ++i) {
+        frame_info *info = (i == 0) ? &info0 : &info1;
+        uint32_t expect = (info->req_id == 81u) ? 0x11110001u : 0x22220001u;
+        CHECK(info->req_id == 81u || info->req_id == 82u, "第 %d 帧 req_id 应属于两个请求之一，得到 %u",
+              i, (unsigned)info->req_id);
+        CHECK(payload_u32(info) == expect, "第 %d 帧载荷应与 req_id 匹配，得到 %u", i,
+              (unsigned)payload_u32(info));
+    }
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T12：ONEWAY 不异步 */
+/* ------------------------------------------------------------ T13：ONEWAY 不异步 */
 
-static void test_t12_oneway_not_async(void)
+static void test_t13_oneway_not_async(void)
 {
-    printf("\n=== T12 ONEWAY 请求不参与异步化 ===\n");
+    printf("\n=== T13 ONEWAY 请求不参与异步化 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
     impl_log_reset();
 
-    push_request(&f, MID_ONEWAY, 91u, 0x9000u, MRPC_MSG_ONEWAY);
-    mrpc_endpoint_poll(&f.server, NULL);
+    push_request(&f, 0, MID_ONEWAY, 91u, 0x9000u, MRPC_MSG_ONEWAY);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
 
-    CHECK(f.fo.post_count == 0, "ONEWAY 不该被投递，得到 %d", f.fo.post_count);
+    CHECK(g_manual_osal.post_count == 0, "ONEWAY 不该入队，得到 %d", g_manual_osal.post_count);
     CHECK(g_impl_log_count == 1, "ONEWAY 的 impl 应同步执行，得到 %d", g_impl_log_count);
-    CHECK(f.server_side.sent_count == 0, "ONEWAY 不回响应，得到 %d", f.server_side.sent_count);
+    CHECK(f.e[0].side.sent_count == 0, "ONEWAY 不回响应，得到 %d", f.e[0].side.sent_count);
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T13：impl 错误码透传 */
+/* ------------------------------------------------------------ T14：impl 错误码透传 */
 
-static void test_t13_impl_error_code(void)
+static void test_t14_impl_error_code(void)
 {
-    printf("\n=== T13 impl 错误码原样透传 ===\n");
+    printf("\n=== T14 impl 错误码原样透传 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
 
-    push_request(&f, MID_AFAIL, 101u, 0xA000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, NULL);
-    CHECK(f.fo.post_count == 1, "应已投递，得到 %d", f.fo.post_count);
+    push_request(&f, 0, MID_AFAIL, 101u, 0xA000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(mrpc_async_queue_depth() == 1u, "请求应已入队");
 
-    fake_osal_drain(&f.fo);
-    mrpc_endpoint_poll(&f.server, NULL);
+    mrpc_async_step();
+    CHECK(f.e[0].side.sent_count == 1, "应回一帧错误，得到 %d", f.e[0].side.sent_count);
 
-    CHECK(f.server_side.sent_count == 1, "应回一帧错误，得到 %d", f.server_side.sent_count);
     frame_info info;
-    CHECK(sent_frame(&f, 0, &info) == 1, "应能解析错误帧");
+    CHECK(sent_frame(&f, 0, 0, &info) == 1, "应能解析错误帧");
     CHECK(info.type == (uint8_t)MRPC_MSG_ERROR, "应是 ERROR 帧，得到 %u", (unsigned)info.type);
     CHECK(error_code_of(&info) == MRPC_ERR_IMPL, "错误码应为 IMPL(-6)，得到 %d",
           error_code_of(&info));
     CHECK(info.req_id == 101u, "错误帧的 req_id 应一致，得到 %u", (unsigned)info.req_id);
 
-    /* 错误响应后槽位同样要释放 */
-    int free_cnt = 0;
-    job_pool_stats(&f, &free_cnt, NULL, NULL);
-    CHECK(free_cnt == (int)MRPC_MAX_ASYNC_JOBS, "错误响应后槽位应释放，空闲 %d", free_cnt);
+    /* 错误响应后端点也应收敛 */
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 0u, "端点应已收敛，得到 %u",
+          (unsigned)mrpc_async_endpoint_pending(&f.e[0].ep));
+    pool_reset();
 }
 
-/* ------------------------------------------------------------ T14：转发路径不变 */
+/* ------------------------------------------------------------ T15：转发路径不变 */
 
 /* 转发目标端点（全局：路由回调要用） */
 static mrpc_endpoint *g_fwd_target = NULL;
@@ -1002,46 +1030,41 @@ static int route_to_target(uint16_t method_id, mrpc_forward_route *out_route)
     return MRPC_OK;
 }
 
-static void test_t14_forward_unchanged(void)
+static void test_t15_forward_unchanged(void)
 {
-    printf("\n=== T14 命中转发的请求不走异步路径 ===\n");
+    printf("\n=== T15 命中转发的请求不走异步路径 ===\n");
 
     fixture f;
     fixture_setup(&f, 1);
+    pool_enter_manual();
 
     /* 转发目标端点 */
-    mrpc_endpoint target;
-    mrpc_link target_link;
-    test_link_t target_side;
-    pipe_t target_rx;
-    pipe_t target_tx;
-    memset(&target_side, 0, sizeof(target_side));
-    memset(&target_rx, 0, sizeof(target_rx));
-    memset(&target_tx, 0, sizeof(target_tx));
-    target_side.rx = &target_rx;
-    target_side.tx = &target_tx;
-    target_link.user = &target_side;
-    mrpc_endpoint_init(&target, "target", &target_link, &TEST_OPS);
+    test_ep target;
+    memset(&target, 0, sizeof(target));
+    target.side.tx = &target.tx;
+    target.side.rx = &target.rx;
+    target.link.user = &target.side;
+    mrpc_endpoint_init(&target.ep, "target", &target.link, &TEST_OPS);
 
-    g_fwd_target = &target;
-    f.server.route = route_to_target;
+    g_fwd_target = &target.ep;
+    f.e[0].ep.route = route_to_target;
 
     mrpc_forward_table fwd;
     mrpc_forward_init(&fwd);
 
     impl_log_reset();
-    push_request(&f, MID_FWD, 111u, 0xB000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.server, &fwd);
+    push_request(&f, 0, MID_FWD, 111u, 0xB000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, &fwd);
 
-    /* 转发路径与异步无关：不应投递任务，也不应本地执行 */
-    CHECK(f.fo.post_count == 0, "转发请求不该被投递，得到 %d", f.fo.post_count);
+    /* 转发路径与异步无关：不应入队，也不应本地执行 */
+    CHECK(g_manual_osal.post_count == 0, "转发请求不该入队，得到 %d", g_manual_osal.post_count);
     CHECK(g_impl_log_count == 0, "转发请求不该本地执行，得到 %d", g_impl_log_count);
-    CHECK(f.server_side.sent_count == 0, "转发请求不该就地回帧，得到 %d", f.server_side.sent_count);
+    CHECK(f.e[0].side.sent_count == 0, "转发请求不该就地回帧，得到 %d", f.e[0].side.sent_count);
 
-    /* 目标端点应收到转发的请求帧（转发帧写进目标端点的发送管道） */
+    /* 目标端点应收到转发的请求帧 */
     mrpc_frame_view view;
     memset(&view, 0, sizeof(view));
-    CHECK(pipe_pop_frame(&target_tx, &view) == 1, "目标端点应收到转发帧");
+    CHECK(pipe_pop_frame(&target.tx, &view) == 1, "目标端点应收到转发帧");
     if (view.frame != NULL) {
         mrpc_msg_type type;
         uint16_t mid = 0;
@@ -1054,33 +1077,205 @@ static void test_t14_forward_unchanged(void)
     }
 
     g_fwd_target = NULL;
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T16：端点关闭 */
+
+/*
+ * T16：端点关闭后，队列里指向它的元素必须被丢弃（不回包），
+ * 且端点引用计数必须归零 —— 否则调用方永远不敢释放端点内存（UAF）。
+ */
+static void test_t16_endpoint_close(void)
+{
+    printf("\n=== T16 端点关闭 → 队列元素丢弃且引用归零 ===\n");
+
+    fixture f;
+    fixture_setup(&f, 1);
+    pool_enter_manual();
+    impl_log_reset();
+
+    push_request(&f, 0, MID_ASYNC, 121u, 0xC000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 1u, "端点应有一条未收敛");
+
+    mrpc_async_endpoint_close(&f.e[0].ep);
+
+    /* 已关闭的端点不再接受新提交 */
+    push_request(&f, 0, MID_ASYNC, 122u, 0xC001u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(mrpc_async_queue_depth() == 1u, "已关闭端点的请求不该再入队，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+
+    /* 队列里那个元素被 worker 取出后丢弃 */
+    CHECK(mrpc_async_step() == 1, "step 应取到那个元素");
+    CHECK(f.e[0].side.sent_count == 0, "已关闭端点不该回帧，得到 %d", f.e[0].side.sent_count);
+    CHECK(g_impl_log_count == 0, "已关闭端点的元素不该执行 impl，得到 %d", g_impl_log_count);
+
+    /* 引用必须归零：端点内存可以安全释放 */
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 0u, "端点引用应归零，得到 %u",
+          (unsigned)mrpc_async_endpoint_pending(&f.e[0].ep));
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T17：args 超长拒绝 */
+
+/*
+ * T17：args 超长必须**直接拒绝**（MRPC_ERR_NO_SPACE），不得静默截断。
+ * 静默截断会让对端拿到残缺的参数却收到成功响应 —— 静默的数据损坏。
+ */
+static void test_t17_args_too_long(void)
+{
+    printf("\n=== T17 args 超长 → 拒绝而非截断 ===\n");
+
+    fixture f;
+    fixture_setup(&f, 1);
+    pool_enter_manual();
+
+    uint8_t big[MRPC_MAX_STRUCT_SIZE + 16u];
+    memset(big, 0xAB, sizeof(big));
+
+    const mrpc_method_entry *m = mrpc_method_find(MID_ASYNC);
+    CHECK(m != NULL, "应能查到方法");
+
+    int rc = mrpc_async_submit(&f.e[0].ep, m, MID_ASYNC, 131u, big, (uint16_t)sizeof(big));
+    CHECK(rc == MRPC_ERR_NO_SPACE, "args 超长应返回 NO_SPACE，得到 %d", rc);
+    CHECK(mrpc_async_queue_depth() == 0u, "被拒绝的请求不该入队，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED) == 0, "被拒绝的请求不该占槽位");
+    CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 0u, "被拒绝的请求不该留下引用");
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T18：整帧有序写出 */
+
+/*
+ * T18：同一端点的多帧响应必须**整帧**写出（不会出现字节交织）。
+ * 帧头是自描述的：能解析出正确的 type/req_id/载荷，才算整帧完整。
+ *
+ * 注意每端点在途配额是 q = MRPC_ASYNC_MAX_INFLIGHT，
+ * 所以同一端点最多只能有 q 个请求同时在途 —— 分两批验证。
+ */
+static void test_t18_frame_integrity(void)
+{
+    printf("\n=== T18 同端点多帧响应整帧有序 ===\n");
+
+    fixture f;
+    fixture_setup(&f, 1);
+    pool_enter_manual();
+
+    /* 第一批：填满本端点的在途配额 */
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        push_request(&f, 0, MID_ASYNC, (uint16_t)(140u + i), 0xD000u + i, MRPC_MSG_REQUEST);
+        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    }
+    CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MAX_INFLIGHT, "第一批应全部入队，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        CHECK(mrpc_async_step() == 1, "第 %u 次 step 应执行一个元素", (unsigned)i);
+    }
+
+    /* 第二批：槽位已回收，可以再投 */
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        push_request(&f, 0, MID_ASYNC, (uint16_t)(150u + i), 0xE000u + i, MRPC_MSG_REQUEST);
+        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    }
+    for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
+        CHECK(mrpc_async_step() == 1, "第 %u 次 step 应执行一个元素", (unsigned)i);
+    }
+
+    int total = (int)MRPC_ASYNC_MAX_INFLIGHT * 2;
+    CHECK(f.e[0].side.sent_count == total, "应回 %d 帧，得到 %d", total, f.e[0].side.sent_count);
+
+    /* 每帧都能独立解析，且载荷与自己的 req_id 对应 */
+    for (int i = 0; i < total; ++i) {
+        frame_info info;
+        CHECK(sent_frame(&f, 0, i, &info) == 1, "第 %d 帧应能解析", i);
+        CHECK(info.type == (uint8_t)MRPC_MSG_RESPONSE, "第 %d 帧应是 RESPONSE，得到 %u", i,
+              (unsigned)info.type);
+        uint32_t expect = 0u;
+        if (info.req_id >= 140u && info.req_id < 150u) {
+            expect = 0xD000u + (info.req_id - 140u) + 1u;
+        } else if (info.req_id >= 150u && info.req_id < 160u) {
+            expect = 0xE000u + (info.req_id - 150u) + 1u;
+        } else {
+            CHECK(0, "第 %d 帧 req_id 越界：%u", i, (unsigned)info.req_id);
+            continue;
+        }
+        CHECK(payload_u32(&info) == expect, "第 %d 帧载荷应与 req_id 匹配，得到 %u", i,
+              (unsigned)payload_u32(&info));
+    }
+    pool_reset();
+}
+
+/* ------------------------------------------------------------ T19：槽位回收 */
+
+/*
+ * T19：端点在途槽位必须能被回收 —— 否则跑满 q 个请求后配额永久耗尽。
+ */
+static void test_t19_slot_recycle(void)
+{
+    printf("\n=== T19 在途槽位回收（配额不被永久吃掉） ===\n");
+
+    fixture f;
+    fixture_setup(&f, 1);
+    pool_enter_manual();
+
+    /* 连续跑 3 倍配额个请求，全部成功 */
+    int total = (int)MRPC_ASYNC_MAX_INFLIGHT * 3;
+    uint16_t rid = 200;
+    for (int i = 0; i < total; ++i) {
+        push_request(&f, 0, MID_ASYNC, rid++, 0xE000u, MRPC_MSG_REQUEST);
+        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        CHECK(mrpc_async_step() == 1, "第 %d 次 step 应执行一个元素", i);
+    }
+    CHECK(f.e[0].side.sent_count == total, "应回 %d 帧响应，得到 %d", total, f.e[0].side.sent_count);
+
+    /* 槽位必须能被复用：再投一个仍要被接受 */
+    push_request(&f, 0, MID_ASYNC, rid, 0xE000u, MRPC_MSG_REQUEST);
+    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    CHECK(f.e[0].side.sent_count == total, "新请求不该被背压，得到 %d", f.e[0].side.sent_count);
+    CHECK(mrpc_async_queue_depth() == 1u, "新请求应已入队，得到 %u",
+          (unsigned)mrpc_async_queue_depth());
+    pool_reset();
 }
 
 /* ------------------------------------------------------------ 主流程 */
 
 int main(void)
 {
-    printf("minirpc 并行调用异步化回归测试（设计契约 §9.2 T1–T15）\n");
+    printf("minirpc 异步 job 池回归测试（全局 MQ + 固定 worker 池）\n");
     printf("=====================================================\n");
-    printf("MRPC_ENABLE_ASYNC=%d  MRPC_MAX_ASYNC_JOBS=%u  sizeof(mrpc_endpoint)=%u  "
-           "sizeof(mrpc_async_job)=%u\n",
-           (int)MRPC_ENABLE_ASYNC, (unsigned)MRPC_MAX_ASYNC_JOBS,
-           (unsigned)sizeof(mrpc_endpoint), (unsigned)sizeof(mrpc_async_job));
+    printf("MRPC_ENABLE_ASYNC=%d  M(workers)=%u  D(MQ)=%u  q(inflight/端点)=%u  "
+           "tx_depth=%u\n",
+           (int)MRPC_ENABLE_ASYNC, (unsigned)MRPC_ASYNC_WORKERS, (unsigned)MRPC_ASYNC_MQ_DEPTH,
+           (unsigned)MRPC_ASYNC_MAX_INFLIGHT, (unsigned)MRPC_ASYNC_TX_DEPTH);
+    printf("sizeof(mrpc_endpoint)=%u  sizeof(mrpc_endpoint_async)=%u  sizeof(mrpc_mq_item)=%u  "
+           "sizeof(mrpc_flight_ent)=%u  offsetof(async)=%u\n",
+           (unsigned)sizeof(mrpc_endpoint), (unsigned)sizeof(mrpc_endpoint_async),
+           (unsigned)sizeof(mrpc_mq_item), (unsigned)sizeof(mrpc_flight_ent),
+           (unsigned)offsetof(mrpc_endpoint, async));
 
     test_t1_equivalence();
     test_t2_async_normal();
     test_t3_non_async_method();
-    test_t4_degrade_without_osal();
-    test_t5_pool_full();
-    test_t6_post_failure();
-    test_t7_timeout_error_frame();
-    test_t8_slot_not_reused();
-    test_t9_release_after_worker_done();
-    test_t10_req_id_unique();
-    test_t11_out_of_order();
-    test_t12_oneway_not_async();
-    test_t13_impl_error_code();
-    test_t14_forward_unchanged();
+    test_t4_degrade_without_pool();
+    test_t5_endpoint_quota();
+    test_t6_global_queue_full();
+    test_t7_endpoint_isolation();
+    test_t8_timeout_error_frame();
+    test_t9_timeout_from_enqueue();
+    test_t10_no_double_reply();
+    test_t11_req_id_unique();
+    test_t12_req_id_pairing();
+    test_t13_oneway_not_async();
+    test_t14_impl_error_code();
+    test_t15_forward_unchanged();
+    test_t16_endpoint_close();
+    test_t17_args_too_long();
+    test_t18_frame_integrity();
+    test_t19_slot_recycle();
 
     printf("\n=====================================================\n");
     printf("通过 %d，失败 %d\n", g_pass, g_fail);

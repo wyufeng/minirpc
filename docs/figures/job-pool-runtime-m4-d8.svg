@@ -1,0 +1,166 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 700" width="980" height="700" font-family="Segoe UI, PingFang SC, Microsoft YaHei, sans-serif">
+  <defs>
+    <marker id="arw" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#5b6b7c"/>
+    </marker>
+    <marker id="arwRed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#c0392b"/>
+    </marker>
+  </defs>
+
+  <rect width="980" height="700" fill="#ffffff"/>
+
+  <text x="24" y="36" font-size="20" font-weight="700" fill="#1b2733">minirpc 异步 job 池运行时结构（M = 4 worker / D = 8 全局 MQ）</text>
+  <text x="24" y="58" font-size="13" fill="#5b6b7c">B 路线：MQ + Lock —— worker 在端点锁内判权后直发响应，无 UDP 唤醒通道</text>
+
+  <!-- ===== 全局 MQ ===== -->
+  <rect x="24" y="80" width="932" height="150" rx="8" fill="#eef4fb" stroke="#3f7fbf" stroke-width="2"/>
+  <text x="40" y="104" font-size="15" font-weight="700" fill="#1b527d">全局唯一消息队列（深度 D = 8，payload 8 × 280 B = 2240 B，全局一份不随端点增长）</text>
+  <text x="40" y="122" font-size="12" fill="#5b6b7c">队列元素 = args(256B, 8B 对齐) + ep + deadline_ms + token + method_id + req_id + args_len（不含 ret，ret 只在 worker 栈上）</text>
+
+  <!-- 8 slots -->
+  <g font-size="11" fill="#12324d">
+    <g>
+      <rect x="40" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="46" y="150" font-weight="700">slot 0</text>
+      <text x="46" y="166">args 256</text>
+      <text x="46" y="181">ep · deadline</text>
+      <text x="46" y="196">token · rid</text>
+      <text x="46" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="152" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="158" y="150" font-weight="700">slot 1</text>
+      <text x="158" y="166">args 256</text>
+      <text x="158" y="181">ep · deadline</text>
+      <text x="158" y="196">token · rid</text>
+      <text x="158" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="264" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="270" y="150" font-weight="700">slot 2</text>
+      <text x="270" y="166">args 256</text>
+      <text x="270" y="181">ep · deadline</text>
+      <text x="270" y="196">token · rid</text>
+      <text x="270" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="376" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="382" y="150" font-weight="700">slot 3</text>
+      <text x="382" y="166">args 256</text>
+      <text x="382" y="181">ep · deadline</text>
+      <text x="382" y="196">token · rid</text>
+      <text x="382" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="488" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="494" y="150" font-weight="700">slot 4</text>
+      <text x="494" y="166">args 256</text>
+      <text x="494" y="181">ep · deadline</text>
+      <text x="494" y="196">token · rid</text>
+      <text x="494" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="600" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="606" y="150" font-weight="700">slot 5</text>
+      <text x="606" y="166">args 256</text>
+      <text x="606" y="181">ep · deadline</text>
+      <text x="606" y="196">token · rid</text>
+      <text x="606" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="712" y="134" width="104" height="80" rx="4" fill="#ffffff" stroke="#9dc3e6"/>
+      <text x="718" y="150" font-weight="700">slot 6</text>
+      <text x="718" y="166">args 256</text>
+      <text x="718" y="181">ep · deadline</text>
+      <text x="718" y="196">token · rid</text>
+      <text x="718" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+    <g>
+      <rect x="824" y="134" width="116" height="80" rx="4" fill="#fdf6e8" stroke="#d9a441"/>
+      <text x="830" y="150" font-weight="700">slot 7</text>
+      <text x="830" y="166">args 256</text>
+      <text x="830" y="181">ep · deadline</text>
+      <text x="830" y="196">token · rid</text>
+      <text x="830" y="208" fill="#8a6d3b">280 B</text>
+    </g>
+  </g>
+
+  <text x="946" y="180" font-size="11" fill="#8a6d3b" text-anchor="end">满则 MRPC_ERR_NO_SPACE</text>
+
+  <!-- ===== worker 池 ===== -->
+  <rect x="24" y="286" width="932" height="140" rx="8" fill="#eef8f2" stroke="#3d9a6b" stroke-width="2"/>
+  <text x="40" y="310" font-size="15" font-weight="700" fill="#1f6b47">固定全局 worker 池（M = 4，栈 4096 B/个，共 16 KB，全局一份）</text>
+  <text x="40" y="328" font-size="12" fill="#5b6b7c">worker 栈预算：队列元素拷贝 280 + ret 256 + mrpc_send_response 栈帧 ≈ 500 + lwIP 调用链 → 3072 B 不足，4096 B 起步</text>
+
+  <g font-size="12" fill="#12324d">
+    <rect x="40" y="340" width="216" height="72" rx="5" fill="#ffffff" stroke="#8fcfae"/>
+    <text x="52" y="362" font-weight="700">worker 0</text>
+    <text x="52" y="382">出队 → 按值拷贝 item</text>
+    <text x="52" y="400">执行 impl → ret(栈上 256B)</text>
+    <rect x="270" y="340" width="216" height="72" rx="5" fill="#ffffff" stroke="#8fcfae"/>
+    <text x="282" y="362" font-weight="700">worker 1</text>
+    <text x="282" y="382">取端点锁 → CAS 判权</text>
+    <text x="282" y="400">→ 状态迁移 → 交 tx 队列</text>
+    <rect x="500" y="340" width="216" height="72" rx="5" fill="#ffffff" stroke="#8fcfae"/>
+    <text x="512" y="362" font-weight="700">worker 2</text>
+    <text x="512" y="382">锁内禁止阻塞 socket 写</text>
+    <text x="512" y="400">（INV-3）</text>
+    <rect x="730" y="340" width="216" height="72" rx="5" fill="#ffffff" stroke="#8fcfae"/>
+    <text x="742" y="362" font-weight="700">worker 3</text>
+    <text x="742" y="382">CAS 失败 → 闭嘴不发</text>
+    <text x="742" y="400">（超时方已发 ERROR）</text>
+  </g>
+
+  <!-- MQ -> worker arrow -->
+  <line x1="180" y1="230" x2="180" y2="282" stroke="#5b6b7c" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="190" y="262" font-size="11" fill="#5b6b7c">阻塞取元素（OSAL 队列原语，无网络栈）</text>
+  <line x1="800" y1="230" x2="800" y2="282" stroke="#5b6b7c" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="810" y="262" font-size="11" fill="#5b6b7c">D=8 &gt; M=4：排队区可容纳更多请求</text>
+
+  <!-- ===== 端点 ===== -->
+  <rect x="24" y="472" width="450" height="196" rx="8" fill="#f5f2fa" stroke="#7d63b8" stroke-width="2"/>
+  <text x="40" y="496" font-size="15" font-weight="700" fill="#4c3a86">端点 A（连接 1）</text>
+  <text x="40" y="514" font-size="12" fill="#5b6b7c">在途表 q × 16 B（q = 2 时 32 B）· 端点锁 · tx 队列 · alive 标志 + 引用计数</text>
+  <g font-size="11" fill="#2e2447">
+    <rect x="40" y="526" width="200" height="56" rx="4" fill="#ffffff" stroke="#b3a1d6"/>
+    <text x="48" y="544" font-weight="700">flight_ent[0]</text>
+    <text x="48" y="560">token · deadline</text>
+    <text x="48" y="575">rid · mid · state</text>
+    <rect x="256" y="526" width="200" height="56" rx="4" fill="#ffffff" stroke="#b3a1d6"/>
+    <text x="264" y="544" font-weight="700">flight_ent[1]</text>
+    <text x="264" y="560">token · deadline</text>
+    <text x="264" y="575">responded (CAS 判权)</text>
+  </g>
+  <text x="40" y="606" font-size="12" fill="#4c3a86">状态机：PENDING → SENDING → DONE / TIMEOUT</text>
+  <text x="40" y="626" font-size="12" fill="#8a5a2b">在途 ≥ q(2) → 直接 NO_SPACE，不排队等</text>
+  <text x="40" y="648" font-size="12" fill="#c0392b">CAS 失败者不得发包 → 保证 INV-1（单 req_id 单包）</text>
+
+  <rect x="506" y="472" width="450" height="196" rx="8" fill="#f5f2fa" stroke="#7d63b8" stroke-width="2"/>
+  <text x="522" y="496" font-size="15" font-weight="700" fill="#4c3a86">端点 B（连接 2）</text>
+  <text x="522" y="514" font-size="12" fill="#5b6b7c">结构与 A 完全相同；每端点独立在途表与 tx 队列</text>
+  <g font-size="11" fill="#2e2447">
+    <rect x="522" y="526" width="200" height="56" rx="4" fill="#ffffff" stroke="#b3a1d6"/>
+    <text x="530" y="544" font-weight="700">flight_ent[0]</text>
+    <text x="530" y="560">token · deadline</text>
+    <text x="530" y="575">rid · mid · state</text>
+    <rect x="738" y="526" width="200" height="56" rx="4" fill="#ffffff" stroke="#b3a1d6"/>
+    <text x="746" y="544" font-weight="700">flight_ent[1]</text>
+    <text x="746" y="560">token · deadline</text>
+    <text x="746" y="575">responded (CAS 判权)</text>
+  </g>
+  <text x="522" y="606" font-size="12" fill="#4c3a86">端点 B 突发不影响 A：配额按端点隔离</text>
+  <text x="522" y="626" font-size="12" fill="#8a5a2b">全局 FIFO 无隔离 → q 配额是唯一隔离手段</text>
+  <text x="522" y="648" font-size="12" fill="#1f6b47">代价：每端点常驻仅 32 B（旧方案 14416 B/端点）</text>
+
+  <line x1="240" y1="412" x2="240" y2="468" stroke="#5b6b7c" stroke-width="2" marker-end="url(#arw)"/>
+  <line x1="740" y1="412" x2="740" y2="468" stroke="#5b6b7c" stroke-width="2" marker-end="url(#arw)"/>
+
+  <!-- poll 线程 -->
+  <rect x="24" y="620" width="932" height="64" rx="8" fill="#f0f3f6" stroke="#8898a8" stroke-width="2"/>
+  <text x="40" y="644" font-size="14" font-weight="700" fill="#33465c">poll 线程（每连接一个）</text>
+  <text x="40" y="666" font-size="12" fill="#5b6b7c">解析请求 → 登记在途表（deadline = 入队时刻 + timeout_ms）→ 入队（非阻塞，满则 ERROR）→ 周期扫在途表判超时（CAS 判权后发 ERROR）→ 泵本端点 tx 队列</text>
+
+  <line x1="490" y1="620" x2="490" y2="596" stroke="#5b6b7c" stroke-width="2" marker-end="url(#arw)"/>
+  <text x="500" y="612" font-size="11" fill="#5b6b7c">入队 / 扫表</text>
+</svg>

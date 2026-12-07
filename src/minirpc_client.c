@@ -13,6 +13,12 @@
 
 #include "minirpc.h"
 
+/*
+ * 异步执行运行时（框架内部接口）。
+ * 这里只用它的「端点发送入口」，宏关闭时它退化为直发，行为不变。
+ */
+#include "minirpc_async.h"
+
 #include <string.h>
 
 /*
@@ -324,7 +330,11 @@ int mrpc_call_async(mrpc_endpoint *ep, uint16_t method_id, const void *args, mrp
     }
 
     /* 6) 发送 */
-    int rc = ep->ops->send_frame(ep->link, frame, (uint16_t)n);
+    /*
+     * 走统一的端点发送入口：异步开启时进端点发送队列，
+     * 保证客户端请求与 worker 发的响应不会字节交织。
+     */
+    int rc = mrpc_async_tx_send(ep, frame, (uint16_t)n);
     if (rc != MRPC_OK) {
         /* 发送失败 → 不能留在在途表里，否则这个 req_id 永远等不到响应 */
         inflight_remove(ep, req_id);

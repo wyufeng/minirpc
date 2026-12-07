@@ -20,6 +20,7 @@
  */
 
 #include "minirpc.h"
+#include "minirpc_async.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -352,40 +353,28 @@ static int harness_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 static const mrpc_link_ops HARNESS_OPS = {
     harness_send_frame,
     harness_recv_frame_view,
+    NULL,
     NULL
 };
 
-/* ------------------------------------------------------------ 假 OSAL */
+/* ------------------------------------------------------------ 手动模式 OSAL */
 
 /*
- * 假 OSAL（设计契约 §9.1）：post 把任务塞进 FIFO，测试手动 drain。
+ * OSAL v2（设计契约 §6-4）：全局 MQ + 固定 worker 池。
  *
+ * 这里用**手动模式**：spawn_workers == NULL → 框架只往全局队列里塞元素，
+ * 由本文件用 mrpc_async_step() 逐个取出执行。
  * 于是异步路径的测试是**单线程、确定性**的：不需要真线程、不需要 sleep。
+ *
+ * 注意：全局池是**单例**，因此 OSAL 的 user 上下文必须是**静态**的
+ * ——不能指向某个用例的栈对象（用例返回后就是悬垂指针）。
  */
 typedef struct {
-    void (*fns[16])(void *);
-    void *args[16];
-    int head, tail;
-    int post_count;
-    int post_fail;
+    int post_count; /* 入队次数（= 旧实现的 post_count） */
+    int wait_count;
 } fake_osal;
 
-static int fake_post(void *user, void (*fn)(void *), void *arg)
-{
-    fake_osal *fo = (fake_osal *)user;
-
-    if (fo->post_fail) {
-        return MRPC_ERR_NO_SPACE;
-    }
-    if (fo->tail - fo->head >= (int)(sizeof(fo->fns) / sizeof(fo->fns[0]))) {
-        return MRPC_ERR_NO_SPACE;
-    }
-    fo->fns[fo->tail] = fn;
-    fo->args[fo->tail] = arg;
-    fo->tail++;
-    fo->post_count++;
-    return MRPC_OK;
-}
+static fake_osal g_fake_osal;
 
 static void fake_lock(void *user)
 {
@@ -397,21 +386,40 @@ static void fake_unlock(void *user)
     (void)user;
 }
 
+static int fake_notify_post(void *user)
+{
+    fake_osal *fo = (fake_osal *)user;
+    fo->post_count++;
+    return MRPC_OK;
+}
+
+static int fake_notify_wait(void *user, uint32_t timeout_ms)
+{
+    fake_osal *fo = (fake_osal *)user;
+    (void)timeout_ms;
+    fo->wait_count++;
+    return MRPC_ERR_TIMEOUT;
+}
+
 static const mrpc_osal_ops FAKE_OSAL = {
-    fake_post,
     fake_lock,
-    fake_unlock
+    fake_unlock,
+    NULL, /* spawn_workers == NULL → 手动模式 */
+    fake_notify_post,
+    fake_notify_wait
 };
 
+/*
+ * 排空全局队列：逐个取件执行（等价于旧实现的 fake_osal_drain）。
+ */
 static int fake_osal_drain(fake_osal *fo)
 {
     int n = 0;
 
-    while (fo->head < fo->tail) {
-        fo->fns[fo->head](fo->args[fo->head]);
-        fo->head++;
+    while (mrpc_async_step()) {
         n++;
     }
+    (void)fo;
     return n;
 }
 
@@ -426,7 +434,6 @@ typedef struct {
     test_link_t server_side;
     pipe_t client_to_server;
     pipe_t server_to_client;
-    fake_osal fo;
 } fixture;
 
 static void fixture_setup(fixture *f)
@@ -445,11 +452,13 @@ static void fixture_setup(fixture *f)
     mrpc_endpoint_init(&f->server, "server", &f->server_link, &HARNESS_OPS);
 
     /*
-     * 服务端注入 OSAL：标记了 async_capable 的方法走异步路径，
-     * 其余方法仍走同步路径（行为与今天完全一致）。
+     * 初始化**全局**异步池（OSAL v2 只有一个注入点）。
+     *
+     * 手动模式：spawn_workers == NULL，元素只入队，由 fake_osal_drain() 逐个执行。
+     * 标记了 async_capable 的方法走异步路径，其余方法仍走同步路径。
      */
-    mrpc_endpoint_set_osal(&f->server, &FAKE_OSAL);
-    mrpc_endpoint_set_osal_user(&f->server, &f->fo);
+    memset(&g_fake_osal, 0, sizeof(g_fake_osal));
+    mrpc_async_pool_init(&FAKE_OSAL, &g_fake_osal);
 }
 
 static test_msg make_args(uint32_t value)
@@ -606,7 +615,7 @@ static void case_async(void)
     mrpc_call_async(&f.client, MID_ASYNC, &args, harness_cb, NULL, 1000u, &rid);
 
     mrpc_endpoint_poll(&f.server, NULL); /* 服务端收下请求 → 投递异步 job，本轮不回响应 */
-    fake_osal_drain(&f.fo);              /* 执行 worker（单线程假 OSAL） */
+    fake_osal_drain(&g_fake_osal);       /* 取件执行（单线程手动模式） */
     mrpc_endpoint_poll(&f.server, NULL); /* 扫 job 池 → 回响应 */
     mrpc_endpoint_poll(&f.client, NULL); /* 客户端收响应 → 回调 */
 
@@ -616,8 +625,9 @@ static void case_async(void)
      * 否则「C 侧异步 vs Python 侧同步」的对拍就退化成了同步对同步，
      * 什么也没验证（差分测试的退出码非 0 → 门禁失败）。
      */
-    if (f.fo.post_count != 1) {
-        fprintf(stderr, "harness: async 场景没有走异步路径（post_count=%d）\n", f.fo.post_count);
+    if (g_fake_osal.post_count != 1) {
+        fprintf(stderr, "harness: async 场景没有走异步路径（post_count=%d）\n",
+                g_fake_osal.post_count);
         exit(3);
     }
 #endif
@@ -695,6 +705,7 @@ static int stdio_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 static const mrpc_link_ops STDIO_OPS = {
     stdio_send_frame,
     stdio_recv_frame_view,
+    NULL,
     NULL
 };
 

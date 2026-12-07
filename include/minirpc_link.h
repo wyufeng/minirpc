@@ -69,9 +69,9 @@ typedef struct mrpc_link_ops {
      *       MRPC_ERR_TIMEOUT 表示超时（无数据）；
      *       其他为错误。
      *
-     * **异步模式下的必要条件**（见 docs/并行调用异步化设计.md §8）：
+     * **异步模式下的必要条件**（见 docs/异步job池设计契约v1.md §8）：
      * 本函数必须**有界返回** —— 无数据时返回 MRPC_ERR_TIMEOUT，
-     * 不得无限阻塞。否则 poll 线程永远回不到「扫描 job 池」那一步，
+     * 不得无限阻塞。否则 poll 线程永远回不到「扫描在途表」那一步，
      * 已在后台完成的异步响应会一直排队，直到下一帧到来才被发出。
      *
      * 这不是新增约束：MRPC_ERR_TIMEOUT 早已在契约里，只是异步化把它
@@ -85,6 +85,21 @@ typedef struct mrpc_link_ops {
      * 为 NULL 表示链路无需回收。
      */
     void (*on_view_consumed)(mrpc_link *link);
+
+    /*
+     * 可选钩子：把链路**内部缓冲**里的待发数据推出去。
+     *
+     * 存在的理由：字节流传输（TCP）一次 send() 可能只写出去一部分，
+     * 剩下的字节必须留在链路里，等下一轮再推。
+     * send_frame 返回 MRPC_OK 只代表「帧已被链路接收」，
+     * 不代表「字节已经离开网卡」—— 由本钩子负责把剩下的推出去。
+     *
+     * 为 NULL 表示链路没有内部缓冲（共享内存 / 管道这类整帧搬运的实现）。
+     *
+     * 线程约束：调用方（框架的端点发送队列）保证同一时刻只有一个写者，
+     * 因此本钩子不需要自己加锁。
+     */
+    int (*flush_tx)(mrpc_link *link);
 } mrpc_link_ops;
 
 /* ------------------------------------------------------------ 编码模式 */
@@ -110,7 +125,7 @@ typedef enum {
 /*
  * 协商状态。挂在端点上（链路级属性：布局一致性是链路的性质，不是方法的性质）。
  */
-typedef struct {
+typedef struct mrpc_negotiation {
     uint8_t negotiated;        /* 1 = 已收到对端握手 */
     uint8_t peer_caps;         /* 对端能力位 */
     uint32_t peer_layout_hash; /* 对端布局哈希 */
@@ -118,6 +133,17 @@ typedef struct {
     uint32_t local_layout_hash; /* 本端布局哈希（生成器给出） */
     uint8_t hello_sent;        /* 1 = 本端已发出过握手 */
     uint8_t hello_acked;       /* 1 = 已回应过对端握手 */
+
+    /*
+     * 可选的帧发送旁路（异步开启时由框架注入）。
+     *
+     * 握手回复由 poll 线程发，异步响应由 worker 发 —— 两者若同时往同一个
+     * socket 写就会字节交织。把握手也纳入端点的发送通道即可根治。
+     *
+     * 回调收到 neg 指针：neg 嵌在 mrpc_endpoint 里，移植方可用 container_of
+     * 反查端点。为 NULL 时退回 ops->send_frame（同步框架的默认行为）。
+     */
+    int (*tx_send)(struct mrpc_negotiation *neg, const uint8_t *frame, uint16_t len);
 } mrpc_negotiation;
 
 /*

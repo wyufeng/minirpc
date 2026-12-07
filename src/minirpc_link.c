@@ -55,7 +55,7 @@ static uint32_t rd_u32(const uint8_t *p)
  * 发一帧 HELLO。method_id 固定 0（握手不指向任何方法）。
  * flags 恒为 0：握手帧本身恒为 WIRE 语义，没有歧义。
  */
-static int send_hello(mrpc_link *link, const mrpc_link_ops *ops, const mrpc_negotiation *neg)
+static int send_hello(mrpc_link *link, const mrpc_link_ops *ops, mrpc_negotiation *neg)
 {
     uint8_t payload[MRPC_HANDSHAKE_PAYLOAD_SIZE];
     uint8_t frame[MRPC_FRAME_HEADER_SIZE + MRPC_HANDSHAKE_PAYLOAD_SIZE];
@@ -74,6 +74,14 @@ static int send_hello(mrpc_link *link, const mrpc_link_ops *ops, const mrpc_nego
     if (n == 0)
     {
         return MRPC_ERR_ENCODE;
+    }
+    /*
+     * 优先走端点注入的发送旁路（异步开启时 = 端点发送队列）。
+     * 没有旁路时用 ops->send_frame（同步框架的默认行为）。
+     */
+    if (neg->tx_send != NULL)
+    {
+        return neg->tx_send(neg, frame, (uint16_t)n);
     }
     return ops->send_frame(link, frame, (uint16_t)n);
 }

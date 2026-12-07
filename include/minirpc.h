@@ -22,6 +22,7 @@
 #include "minirpc_err.h"
 #include "minirpc_frame.h"
 #include "minirpc_link.h"
+#include "minirpc_assert.h"
 
 /*
  * OSAL 抽象层（mrpc_osal_ops vtable）：并行调用异步化的移植接口。
@@ -93,24 +94,66 @@ extern "C" {
  * 异步并行能力开关。
  *
  * 未定义或 0：异步相关代码**完全不编入**，产物与同步框架等价，
- *             端点上连 job 池字段都不存在（零内存成本）。
- * 1：编入异步路径；是否真的异步还取决于端点是否注入了 OSAL
- *    （未注入时异步方法同步执行，行为完全等价）。
+ *             端点上连在途表 / 发送队列字段都不存在（零内存成本）。
+ * 1：编入异步路径；是否真的异步还取决于全局 job 池是否已初始化
+ *    （未初始化时异步方法同步执行，行为完全等价）。
  *
- * 依据：docs/并行调用异步化设计.md §6。
+ * 依据：docs/异步job池设计契约v1.md。
  */
 #ifndef MRPC_ENABLE_ASYNC
 #define MRPC_ENABLE_ASYNC 0
 #endif
 
 /*
- * 异步 job 池容量：同一端点最多同时有多少个异步方法在跑。
+ * 全局 worker 数 M：固定大小的全局 worker 池。
  *
- * 这是**上限**，实际并发由 OSAL 侧的 worker 数量与业务资源决定。
- * 编译期覆盖：-DMRPC_MAX_ASYNC_JOBS=8
+ * 这是**并发上限**：同时真正在执行 impl 的请求数不超过 M。
+ * 编译期覆盖：-DMRPC_ASYNC_WORKERS=8
  */
-#ifndef MRPC_MAX_ASYNC_JOBS
-#define MRPC_MAX_ASYNC_JOBS 4u
+#ifndef MRPC_ASYNC_WORKERS
+#define MRPC_ASYNC_WORKERS 4u
+#endif
+
+/*
+ * 全局消息队列深度 D：全局 MQ 里最多同时排队的请求数。
+ *
+ * D 与 M **解耦**：D > M 是这套架构的核心收益 ——
+ * args 内嵌在队列元素里，所以「排队区」不占执行区的成本，
+ * 队列可以比 worker 多，突发流量先排队再被 worker 消化。
+ *
+ * 全局在途上限 = D + M（排队中的 + 正在执行的）。
+ * 编译期覆盖：-DMRPC_ASYNC_MQ_DEPTH=16
+ */
+#ifndef MRPC_ASYNC_MQ_DEPTH
+#define MRPC_ASYNC_MQ_DEPTH 8u
+#endif
+
+/*
+ * 每端点在途配额 q：同一端点最多同时有多少个异步请求在途。
+ *
+ * 全局 FIFO 没有隔离：端点 A 突发会把队列占满，端点 B 全部被拒。
+ * q 是唯一的隔离手段 —— 每端点在途 ≤ q，其余端点不受影响。
+ *
+ * q=2 时，全局 12 个在途可服务 6 个活跃端点。
+ * 编译期覆盖：-DMRPC_ASYNC_MAX_INFLIGHT=4
+ */
+#ifndef MRPC_ASYNC_MAX_INFLIGHT
+#define MRPC_ASYNC_MAX_INFLIGHT 2u
+#endif
+
+/*
+ * 每端点发送队列深度：同一端点最多能有多少帧排队等写出。
+ *
+ * 存在的理由（设计契约 §5.3）：worker 在端点锁内判权后要把响应帧发出去，
+ * 但锁内不得做阻塞式 socket 写；且同一端点的帧必须**整帧有序**地写出，
+ * 不能两个线程同时往同一个 socket 写（会字节交织）。
+ * 于是帧先入本端点发送队列，由拿到「发送权」的那一方在锁外写出。
+ *
+ * 深度取 2：每端点在途上限就是 q=2，正常情况下最多积压 2 帧。
+ * 队列满 = 对端根本不在读 → 丢弃该帧（对端最终会超时），不阻塞 worker。
+ */
+#ifndef MRPC_ASYNC_TX_DEPTH
+#define MRPC_ASYNC_TX_DEPTH 2u
 #endif
 
 /*
@@ -118,6 +161,8 @@ extern "C" {
  *
  * 端点可用 mrpc_endpoint_set_async_timeout() 覆盖；0 = 使用本值。
  * 超时后框架回 MRPC_ERR_TIMEOUT 错误帧（不静默丢弃）。
+ *
+ * **超时从入队时刻起算**（2026-12-07 拍板）：排队等待的时间计入超时预算。
  */
 #ifndef MRPC_DEFAULT_ASYNC_TIMEOUT_MS
 #define MRPC_DEFAULT_ASYNC_TIMEOUT_MS 5000u
@@ -125,47 +170,101 @@ extern "C" {
 
 #if MRPC_ENABLE_ASYNC
 
-/* 异步 job 的状态机取值（见 docs/并行调用异步化设计.md §4.3） */
-#define MRPC_ASYNC_FREE 0u    /* 空闲槽位 */
-#define MRPC_ASYNC_QUEUED 1u  /* 已投递，等待 worker 接手 */
-#define MRPC_ASYNC_RUNNING 2u /* worker 正在执行 impl */
-#define MRPC_ASYNC_READY 3u   /* worker 已写完 ret，等 poll 线程回包 */
-#define MRPC_ASYNC_TIMEOUT 4u /* 已判超时并回过错误帧，等 worker 收尾 */
+/*
+ * 在途条目（flight）的状态机取值（设计契约 §4 不变量）。
+ *
+ *   FREE ──提交──> QUEUED ──worker 取件──> RUNNING ──判权成功──> SENDING ──写出──> DONE
+ *                    │                        │                      │
+ *                    └──── 超时（判权成功）───┴──── 超时 ──────────┴──> TIMEOUT
+ *
+ * SENDING / TIMEOUT 都是「已判权」状态：responded 已经置 1，
+ * 谁先 CAS 成功谁发包，另一方必须闭嘴（保证一个 req_id 只回一帧）。
+ */
+#define MRPC_FLIGHT_FREE 0u    /* 空闲槽位 */
+#define MRPC_FLIGHT_QUEUED 1u  /* 已入队，等待 worker 接手 */
+#define MRPC_FLIGHT_RUNNING 2u /* worker 正在执行 impl */
+#define MRPC_FLIGHT_SENDING 3u /* 已判权，响应帧在发送队列里 */
+#define MRPC_FLIGHT_DONE 4u    /* 响应帧已写出，槽位可回收 */
+#define MRPC_FLIGHT_TIMEOUT 5u /* 已判超时并回过错误帧 */
 
 /*
- * 异步 job。
+ * 队列元素里内嵌的 args 缓冲。
  *
- * 生命周期：FREE → QUEUED → RUNNING → READY →（回包）→ FREE
- *                                    ↘ TIMEOUT →（回错误帧）→ 等 worker_done → FREE
- *
- * 线程模型（见设计契约 §2.3）：
- *   - 槽位的分配 / 释放：poll 线程独占
- *   - args / ret：worker 独占写入，poll 线程只读
- *   - state / worker_done：双方读写，靠 OSAL 的 lock/unlock 保证可见性
+ * 用 union 强制 8 字节对齐：nanopb 按结构体指针写 args，
+ * uint8_t 数组只有 1 字节对齐，RISC-V 上会触发未对齐 trap。
  */
-typedef struct mrpc_async_job {
-    uint8_t state;       /* MRPC_ASYNC_* */
-    uint8_t worker_done; /* worker 是否已写完 ret 并置位（1 = 是） */
+typedef union {
+    uint64_t align_;
+    uint8_t bytes_[MRPC_MAX_STRUCT_SIZE];
+} mrpc_async_args;
+
+/*
+ * 全局 MQ 的队列元素（设计契约 §2.1）。
+ *
+ * **不含 ret**：ret 只在 worker 执行期存在，放在 worker 栈上，
+ * 不进队列元素 —— 否则 8 个槽位要常驻 2 KB 用不上的负载。
+ */
+typedef struct mrpc_mq_item {
+    mrpc_async_args args; /* offset 0，8 字节对齐 */
+    mrpc_endpoint *ep;
+    uint32_t deadline_ms; /* 超时截止时刻（相对毫秒），入队时刻 + timeout */
+    uint32_t token;       /* 在途表令牌：把队列元素与在途条目对上 */
     uint16_t method_id;
     uint16_t req_id;
-    uint32_t deadline_ms;
+    uint16_t args_len;
+    uint16_t _pad;
+} mrpc_mq_item;
 
-    /* impl 的返回值：MRPC_OK = 成功，其余作为错误码回给对端 */
-    int rc;
+/*
+ * 每端点的在途表条目（设计契约 §2.1，16 B）。
+ *
+ * 存在的理由（设计契约 §5.1）：FreeRTOS 队列不可遍历，
+ * poll 线程看不到「已入队但未执行」的请求，deadline 到了也不知道该超时谁。
+ * 每端点维护这张小表，入队登记、worker 更新、poll 线程周期扫描判超时。
+ */
+typedef struct mrpc_flight_ent {
+    uint32_t token;       /* 与 mq_item.token 对应 */
+    uint32_t deadline_ms; /* 与 mq_item.deadline_ms 相同（单一事实源在入队时写两处） */
+    uint16_t req_id;
+    uint16_t method_id;
+    uint8_t state;    /* MRPC_FLIGHT_* */
+    uint8_t responded; /* 判权标志：1 = 已有人负责回包 */
+    uint16_t _pad;
+} mrpc_flight_ent;
+
+/*
+ * 端点侧的异步状态（设计契约 §2.1）。
+ *
+ * 为什么收成一个嵌套结构体：宏关闭时整个结构体**不存在**，
+ * 于是「宏开启比宏关闭多多少字节」可以被精确核算 =
+ * sizeof(mrpc_endpoint_async)，而不是一个只能靠猜的差值。
+ * 尺寸门禁（tools/compile.sh 的 T15 / A2 段）依赖这一点。
+ *
+ * 全局 MQ（MRPC_ASYNC_MQ_DEPTH × mrpc_mq_item）**不在端点里** ——
+ * 它是全局唯一的，所以放在端点上就是纯浪费（D=8 时每端点多 2 KB）。
+ */
+typedef struct mrpc_endpoint_async {
+    /* 在途表（每端点一张，q × 16 B） */
+    mrpc_flight_ent flights[MRPC_ASYNC_MAX_INFLIGHT];
+
+    /* 端点存活标志 + 引用计数（设计契约 §6-3） */
+    uint32_t refs;
+    uint32_t next_token;
+    uint8_t alive;
 
     /*
-     * 所属端点（worker 需要它来取 OSAL 的 lock/unlock 做屏障）。
-     * 设计契约 §5.1 的结构体清单里没有这一项 —— 它是本实现的补充。
+     * 发送队列（设计契约 §5.3）。
+     *
+     * 端点锁内只做「状态迁移 + 入队」，实际 socket 写发生在锁外。
+     * tx_busy 是「发送权」标志：保证同一端点同一时刻只有一个写者，
+     * 否则两个 worker 同时往同一个 socket 写会字节交织。
      */
-    mrpc_endpoint *ep;
-
-    /*
-     * 参数与返回值的暂存副本。
-     * 尺寸取 MRPC_MAX_STRUCT_SIZE（与框架现有上限一致）。
-     */
-    uint8_t args[MRPC_MAX_STRUCT_SIZE];
-    uint8_t ret[MRPC_MAX_STRUCT_SIZE];
-} mrpc_async_job;
+    uint8_t txq[MRPC_ASYNC_TX_DEPTH][MRPC_MAX_FRAME_SIZE];
+    uint16_t txq_len[MRPC_ASYNC_TX_DEPTH];
+    uint8_t txq_head;
+    uint8_t txq_count;
+    uint8_t tx_busy;
+} mrpc_endpoint_async;
 
 #endif /* MRPC_ENABLE_ASYNC */
 
@@ -250,29 +349,31 @@ struct mrpc_endpoint {
 
     /* ------------------------------------------------------------ 异步并行 */
 
-    /*
-     * OSAL 抽象层（NULL = 本端点不做异步，异步方法同步执行）。
-     *
-     * 生命周期由调用方保证（框架只存指针）。
-     */
-    const mrpc_osal_ops *osal;
-
-    /*
-     * 传给 osal 回调的私有上下文。
-     *
-     * 单独一个字段而不是塞进 mrpc_osal_ops，是为了让**多个端点可以共用同一份
-     * OSAL 实现**（函数指针 vtable 一份，user 各不相同）。
-     */
-    void *osal_user;
-
     /* 异步 job 的默认超时（毫秒）。0 = 使用编译期默认 MRPC_DEFAULT_ASYNC_TIMEOUT_MS */
     uint32_t async_timeout_ms;
 
 #if MRPC_ENABLE_ASYNC
-    /* 异步 job 池（宏关闭时该字段完全不编入，零内存成本） */
-    mrpc_async_job jobs[MRPC_MAX_ASYNC_JOBS];
+    /*
+     * 端点侧的异步状态（在途表 + 引用计数 + 发送队列）。
+     *
+     * 宏关闭时这整个字段不存在 → 端点里不残留任何异步内存。
+     */
+    mrpc_endpoint_async async;
 #endif
 };
+
+/*
+ * 编译期不变量：端点的异步块必须是**最后一个成员**。
+ *
+ * 理由：这条约束让「宏关闭时端点里还剩多少异步内存」可以被**精确核算** ——
+ * 宏开启时端点 = 同步前缀 + 异步块，宏关闭时端点 = 同步前缀（按对齐补齐）。
+ * 于是宏开/关的尺寸差只差一个尾块减去对齐 padding，尺寸门禁
+ * （tools/compile.sh 的 T15 / A2 段）据此给出精确判定，而不是模糊的「差不多」。
+ */
+#if MRPC_ENABLE_ASYNC
+MRPC_STATIC_ASSERT(offsetof(mrpc_endpoint, async) + sizeof(mrpc_endpoint_async) == sizeof(mrpc_endpoint),
+                   "mrpc_endpoint 的 async 块必须是最后一个成员（尺寸门禁依赖这条）");
+#endif
 
 /*
  * 初始化端点。
@@ -329,27 +430,61 @@ int mrpc_endpoint_is_tracked(const mrpc_endpoint *ep, uint16_t req_id);
 /* ------------------------------------------------------------ 异步并行 */
 
 /*
- * 给端点注入 OSAL。
+ * 初始化**全局**异步 job 池。
  *
- * 必须在端点初始化之后、开始收帧之前调用。
- * osal 传 NULL 表示不做异步（异步方法同步执行）。
- * osal 的生命周期由调用方保证（框架只存指针）。
+ * 这是 v2 架构里唯一的 OSAL 注入点（旧的 mrpc_endpoint_set_osal 已废弃）：
+ * 队列是全局一份、worker 是全局固定 M 个，因此 OSAL 也必须是全局一份
+ * ——否则「一个端点一个池」，D > M 的收益就没了。
+ *
+ * osal / osal_user 的生命周期由调用方保证（框架只存指针）。
+ * osal->spawn_workers 为 NULL 时进入**手动模式**：元素只入队，
+ * 由应用调用 mrpc_async_step() 逐个取出执行（单线程确定性测试用）。
  *
  * 宏 MRPC_ENABLE_ASYNC 为 0 时本函数仍然存在且安全：只存指针，不生效。
+ *
+ * 返回 MRPC_OK 表示成功；MRPC_ERR_DISPATCH 表示参数非法或 worker 启动失败。
  */
-void mrpc_endpoint_set_osal(mrpc_endpoint *ep, const mrpc_osal_ops *osal);
+int mrpc_async_pool_init(const mrpc_osal_ops *osal, void *osal_user);
+
+/* 关闭全局 job 池（不再接受新的提交；已在跑的 worker 由适配层负责收尾）。 */
+void mrpc_async_pool_shutdown(void);
+
+/* 全局 job 池是否已就绪（未就绪时异步方法同步执行，行为与旧框架等价）。 */
+int mrpc_async_pool_ready(void);
 
 /*
- * 设置传给 osal 回调的私有上下文。
+ * 取出一个队列元素并就地执行（手动模式）。
  *
- * 与 mrpc_endpoint_set_osal 分开是为了让多个端点共用同一份 OSAL 实现：
- * vtable 一份，user 各不相同。
+ * 返回 1 = 执行了一个元素；0 = 队列是空的。
+ * 常驻 worker 模式下不需要调用（worker 自己取件）。
  */
-void mrpc_endpoint_set_osal_user(mrpc_endpoint *ep, void *user);
+int mrpc_async_step(void);
+
+/* 全局队列当前排队元素数 / 容量（观测用）。 */
+uint32_t mrpc_async_queue_depth(void);
+uint32_t mrpc_async_queue_capacity(void);
+
+/*
+ * 本端点还没收敛的在途数（队列里指向它的元素 + 在途表里的条目）。
+ *
+ * 端点销毁**之前**必须等它归零，否则队列里的元素会指向已释放的内存
+ * （设计契约 §6-3 / INV-4）。
+ */
+uint32_t mrpc_async_endpoint_pending(const mrpc_endpoint *ep);
+
+/*
+ * 标记端点不再接受新的异步提交。
+ *
+ * 已在队列里的元素会被 worker 取出后直接丢弃（不再回包）。
+ * 端点内存的释放仍需由应用等 mrpc_async_endpoint_pending() 归零后自行完成。
+ */
+void mrpc_async_endpoint_close(mrpc_endpoint *ep);
 
 /*
  * 设置本端点异步 job 的默认超时（毫秒）。
  * 传 0 表示使用编译期默认 MRPC_DEFAULT_ASYNC_TIMEOUT_MS。
+ *
+ * **超时从入队时刻起算**：deadline = 入队时刻 + 本值。
  */
 void mrpc_endpoint_set_async_timeout(mrpc_endpoint *ep, uint32_t timeout_ms);
 

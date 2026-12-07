@@ -26,8 +26,8 @@
  *
  * B. recv_frame_view 必须**有界返回**
  *    框架的异步路径要求 recv 无数据时返回 MRPC_ERR_TIMEOUT 而不是无限阻塞
- *    （docs/并行调用异步化设计.md §8）。否则 poll 线程永远回不到「扫 job 池」
- *    那一步，已完成的异步响应会一直排队。
+ *    （docs/异步job池设计契约v1.md §8）。否则 poll 线程永远回不到
+ *    「扫在途表」那一步，已超时的请求就永远收不到错误帧。
  *    因此这里用 select() 设一个短超时（默认 5ms）而不是阻塞 recv。
  *
  * C. 不依赖任何 OS 特有头文件
@@ -35,55 +35,51 @@
  *    Linux、macOS、Windows(ws2tcpip) 与 ESP-IDF 的 lwIP 都提供这套 API。
  *    Windows 需要先调用 WSAStartup —— 见 minirpc_tcp_link_wsa_init()。
  *
- * D. 自唤醒通道：等待「socket 可读」**或**「适配层有事要办」
- *    --------------------------------------------------------------
- *    异步 job 在 worker 线程里跑完，响应必须由 poll 线程发出
- *    （设计契约 决策二：worker 绝不调 send_frame）。
- *    如果 poll 线程正阻塞在「等一帧」上，就出现
- *    「job 已完成但响应发不出去」的窗口。
+ * D. **没有唤醒通道**（2026-12-07 重构）
+ *    ------------------------------------------------------------------
+ *    旧实现在每条连接上额外开一对 UDP 回环 socket，专门用来「叫醒 poll 线程」
+ *    （worker 跑完 → 敲一下 → poll 线程立刻去发响应）。
+ *    这套东西有两个问题：
+ *      1. 每条连接占 3 个 socket（数据 + UDP 读 + UDP 写），连接数一多就吃不消；
+ *      2. ESP32 内部任务之间的唤醒**不该走网络栈** —— 自造一个 UDP 协议
+ *         只为了让两个 FreeRTOS 任务说句话，既绕又不可靠（datagram 会丢）。
  *
- *    这个唤醒**由适配层自己闭环**，框架不感知：
- *      - 移植层实现 mrpc_osal_ops.post() 时，在 worker 里跑完 fn 之后，
- *        调 minirpc_tcp_link_wake() 敲一下本链路的唤醒通道；
- *      - 本链路的 recv_frame_view 同时等「socket 可读」与「唤醒通道可读」，
- *        被唤醒时返回 MRPC_ERR_TIMEOUT（等价于「本轮没数据」），
- *        框架照常往下走「扫 job 池」那一步，响应随即发出。
+ *    新方案：**响应由 worker 自己写出去**（MQ+Lock 路线）。
+ *      - worker 判权成功后，把响应帧放进端点的发送队列，
+ *        由拿到「发送权」的一方在**端点锁之外**直接写 socket；
+ *      - 于是「worker 干完了但没人来取」这个窗口根本不存在，
+ *        也就**不需要唤醒通道**了；
+ *      - poll 线程只负责：收帧分发、判超时、推链路内部没写完的字节。
+ *        它的 5ms 轮询只影响「超时判定的粒度」，不影响响应延迟。
  *
- *    为什么框架不需要为此加钩子：
- *      框架把 worker 函数交给适配层（post），适配层在 worker 上下文里
- *      调 fn(arg)；fn 返回时 job 的 state 已经是 READY（在框架的锁内置位）。
- *      所以「有后台任务结束了」这个信号，适配层本来就天然知道，
- *      不需要框架再补一个 wake 钩子告诉它。
+ *    结论：一条连接 = **一个 socket**。
  *
- *    唤醒是**电平触发**的：信号字节留在通道里直到被读走，
- *    因此「信号先到、poll 后进 select」也不会丢唤醒。
+ * E. 发送是**非阻塞**的，且带链路内发送缓冲
+ *    ------------------------------------------------------------------
+ *    TCP 是字节流：一次 send() 可能只写出去一部分。
+ *    旧实现的做法是「没写完就 select 等 1ms 再试」—— 那是**阻塞式写**。
+ *    在全局 worker 池架构下这是致命的：
+ *      - 对端不读 → socket 缓冲满 → worker 持着端点锁死等
+ *        → poll 线程扫不到该端点的在途表 → 超时检测失效
+ *        → 4 个 worker 全被占死 → **全局队列停摆**。
+ *      旧架构下这只卡死一个端点（每端点独立池），全局池下它是全系统级故障。
  *
- *    通道实现（按平台分两种）：
- *      POSIX 且有 pipe()（Linux / macOS / WSL）→ pipe()，**可靠**，信号字节不会丢；
- *      Windows / ESP32(lwIP) / 其它             → UDP 回环 socket 对，best-effort。
- *      注意 ESP32 必须走 UDP：ESP-IDF **不提供** pipe() 实现。
- *      UDP 路径理论上可能丢一个 datagram（回环实际丢包率极低），
- *      丢了的后果**只是延迟变大**（退回「等 recv 超时再扫 job 池」），
- *      不会出错、不会丢响应。
- *      wake_r = 读端（被 select 监听）；wake_w = 写端（worker 往这里发一个字节）。
- *      创建失败时退化为「不启用唤醒」（wake_r = wake_w = -1），
- *      此时链路只靠 recv 超时返回，行为退化但不崩。
- *
- *    关键取舍：**唤醒优先于数据**。
- *      被唤醒时先返回（框架立刻去扫 job 池发响应），数据留到下一轮再取。
- *      理由：数据留在 socket 缓冲里不会丢，下一轮 poll 自然取到；
- *      反过来若先取数据，而这一帧恰好是半包，recv_frame_view 会在内部
- *      继续循环等下一段 —— 这期间唤醒信号就被「顺带」消耗掉了，
- *      job 的响应会被拖到下一个 recv 超时（500ms 级）才发出。
+ *    新做法：
+ *      - send() 只写一次，写不完的字节**留在链路自己的 txbuf 里**；
+ *      - 帧只要被链路接收就返回 MRPC_OK（「已接收」而不是「已离开网卡」）；
+ *      - 剩下的字节由 flush_tx() 在后续轮次推出去；
+ *      - txbuf 满 = 对端根本不在读 → 返回 MRPC_ERR_NO_SPACE，
+ *        由框架的上层决定丢弃还是重试，**绝不阻塞 worker**。
  *
  * 线程模型
  * --------
- * 单个 minirpc_tcp_link 实例**不是线程安全的**：它的缓冲与解析器被并发访问会出错。
- * 约定：一条 TCP 连接 = 一个链路实例 = 一个端点，由**一个线程**负责 poll。
- * 多个连接 = 多个实例 + 多个线程，或单线程轮流 poll（框架的 poll 是非阻塞的）。
+ * 单个 minirpc_tcp_link 实例的**缓冲与解析器**不是线程安全的：
+ * 约定一条 TCP 连接 = 一个链路实例 = 一个端点，
+ * 由**一个线程**负责 poll（收发方向）。
  *
- * 例外：minirpc_tcp_link_wake() 是**唯一**允许跨线程调用的接口
- * （它只写唤醒通道，不碰缓冲与解析器）。
+ * 唯一的例外是发送：异步路径下 worker 也会往同一个 socket 写。
+ * 框架用「端点发送队列 + 发送权标志」保证同一时刻只有一个写者
+ * （见 docs/异步job池设计契约v1.md §5.3），因此链路侧不需要自己加锁。
  */
 
 #ifndef MINIRPC_TCP_LINK_H
@@ -110,10 +106,23 @@ extern "C" {
 #endif
 
 /*
+ * 链路内部发送缓冲的容量（字节）。
+ *
+ * 装的是「还没写出去的那部分字节」。至少要能装下一整帧
+ * （MRPC_MAX_FRAME_SIZE = 256），否则任何一帧都发不出去。
+ * 取 512 是为了能同时缓存两帧（一个响应 + 一个客户端请求）。
+ */
+#ifndef MRPC_TCP_TX_BUF_SIZE
+#define MRPC_TCP_TX_BUF_SIZE 512u
+#endif
+
+/*
  * recv 超时（毫秒）。
  *
- * 决定 poll 的「空转粒度」：链路安静时，poll 线程每 5ms 醒一次扫 job 池。
- * 调小 → 响应更快、CPU 占用更高；调大 → 反之。
+ * 决定 poll 的「空转粒度」：链路安静时，poll 线程每 5ms 醒一次扫在途表。
+ * 调小 → 超时判定更准、CPU 占用更高；调大 → 反之。
+ *
+ * 注意：**不影响响应延迟** —— 响应是 worker 自己写出去的。
  */
 #ifndef MRPC_TCP_RECV_TIMEOUT_MS
 #define MRPC_TCP_RECV_TIMEOUT_MS 5
@@ -129,23 +138,17 @@ typedef struct {
     uint32_t recv_timeout_ms;
 
     /*
-     * 自唤醒通道（适配层内部使用，框架不感知）。
+     * 链路内部发送缓冲（非阻塞发送的落点）。
      *
-     * 实现按平台分两种：
-     *   POSIX 且有 pipe() → pipe()（可靠，信号字节不会丢）
-     *   其它（Windows / ESP32-lwIP）→ UDP 回环 socket 对（best-effort）
-     *
-     *   wake_r —— 读端（被 select 监听）
-     *   wake_w —— 写端（worker 往这里发一个字节）
-     *
-     * 约定：wake_r == -1 表示本平台未启用唤醒通道，
-     * 此时 recv_frame_view 退化为「只等 socket 可读」。
+     * txbuf[tx_off .. tx_len) 是还没写出去的字节。
+     * tx_off == tx_len 表示缓冲是空的。
      */
-    int wake_r;
-    int wake_w;
+    uint8_t txbuf[MRPC_TCP_TX_BUF_SIZE];
+    uint16_t tx_len;
+    uint16_t tx_off;
 } minirpc_tcp_link;
 
-/* 链路 ops（send_frame / recv_frame_view / on_view_consumed）。 */
+/* 链路 ops（send_frame / recv_frame_view / on_view_consumed / flush_tx）。 */
 const mrpc_link_ops *minirpc_tcp_link_ops(void);
 
 /*
@@ -159,27 +162,12 @@ void minirpc_tcp_link_init(minirpc_tcp_link *tl, int fd);
 void minirpc_tcp_link_close(minirpc_tcp_link *tl);
 
 /*
- * 唤醒本链路的 poll 线程。
+ * 把链路内部发送缓冲里的待发字节推出去。
  *
- * 这是**唯一允许跨线程调用**的链路接口：它只往唤醒通道写一个字节，
- * 不碰解析器、帧缓冲、数据 socket —— 与「一个链路实例由一个线程 poll」
- * 的线程模型约定不冲突。
- *
- * 典型用法（适配层自闭环唤醒，框架零改动）：
- *     // 移植层实现 mrpc_osal_ops.post 时：
- *     void (*fn)(void *);  // 框架给的 worker 函数
- *     void  *arg;         // 框架给的 job 指针
- *     worker_body(fn, arg);
- *     minirpc_tcp_link_wake(tl);   // ← 这里
- *
- * 调用时机：worker 跑完 fn(arg) 之后。此时 job 的 state 已经是 READY
- * （在框架的锁内置位），poll 线程被唤醒后立刻回到「扫 job 池」，
- * 响应随即发出。
- *
- * 失败（通道未启用 / socket 错误）一律忽略：唤醒只是优化，
- * 最差情况是退回「等 recv 超时再扫 job 池」，功能不受影响。
+ * 框架每轮 poll 调一次（通过 mrpc_link_ops.flush_tx）。
+ * 返回 MRPC_OK 表示「当前没有积压」或「已全部推完」。
  */
-void minirpc_tcp_link_wake(minirpc_tcp_link *tl);
+int minirpc_tcp_link_flush_tx(minirpc_tcp_link *tl);
 
 /*
  * Windows 专用：初始化 Winsock。

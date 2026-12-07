@@ -92,7 +92,7 @@ static void mem_view_consumed(mrpc_link *link)
     ml->rx.len = 0;
 }
 
-static const mrpc_link_ops g_mem_ops = {mem_send, mem_recv_view, mem_view_consumed};
+static const mrpc_link_ops g_mem_ops = {mem_send, mem_recv_view, mem_view_consumed, NULL};
 
 /* 端点 A 的链路数据搬到端点 B 的接收队列 */
 /* 把 from 的发送队列搬到 to 的接收队列 */
