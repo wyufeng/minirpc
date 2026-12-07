@@ -115,9 +115,24 @@ int mrpc_async_submit(mrpc_endpoint *ep, const mrpc_method_entry *m, uint16_t me
         return MRPC_ERR_DISPATCH;
     }
 
-    /* 1) 分配槽位：池满 → 背压 */
+    /*
+     * 1) 分配槽位：池满 → 背压
+     *
+     * **读 state 必须在临界区内**：worker 线程会在临界区内改 job->state
+     * （QUEUED → RUNNING → READY），poll 线程在这里无锁读它就是真实的数据竞争
+     * （TSAN 实测报告：mrpc_async_submit 读 vs mrpc_async_worker 写）。
+     *
+     * 槽位的分配权只在 poll 线程手里（submit 只会由 poll 线程调用），
+     * 所以在临界区内选定后释放锁不会被别人抢走。
+     */
     for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ASYNC_JOBS; ++i) {
+        int is_free = 0;
+        job_lock(ep);
         if (ep->jobs[i].state == MRPC_ASYNC_FREE) {
+            is_free = 1;
+        }
+        job_unlock(ep);
+        if (is_free) {
             job = &ep->jobs[i];
             break;
         }
