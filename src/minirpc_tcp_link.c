@@ -255,15 +255,24 @@ static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
 /*
  * 唤醒通道：一个「单向字节通道」，worker 往里写，poll 线程从里读。
  *
- * 为什么不用 pipe() 统一实现：
- *   Windows 没有 pipe()，lwIP（ESP32）也没有可靠的「pipe + select」组合。
- *   所以这里的分工是：
- *     POSIX（Linux / macOS / WSL）→ pipe()，**可靠**，信号字节不会丢；
- *     Windows / 其它             → UDP 回环 socket 对，best-effort。
+ * 按平台分两种实现：
+ *   POSIX（Linux / macOS / WSL）→ pipe()，**可靠**，信号字节不会丢；
+ *   Windows / ESP32(lwIP) / 其它 → UDP 回环 socket 对，best-effort。
  *
- *   Windows 那条 UDP 路径在理论上可能丢一个 datagram（回环实际丢包率极低，
+ *   为什么 ESP32 不用 pipe()：ESP-IDF **不提供** pipe() 实现
+ *   （无 unistd.h 的 pipe 声明，esp_libc / lwip / vfs 里都没有）。
+ *   链接期才暴露这个问题，所以 ESP32 必须走 UDP 回环。
+ *
+ *   UDP 那条路径在理论上可能丢一个 datagram（回环实际丢包率极低，
  *   接收缓冲 200KB 级而我们每次只发 1 字节）。丢了的唯一后果是
  *   「这一次唤醒没生效」→ 退回等 recv 超时再扫 job 池，**延迟变大但不出错**。
+ *
+ *   平台判据：
+ *     _WIN32/_WIN64 → Winsock
+ *     __unix__      → POSIX 且有 pipe()
+ *     其它          → lwIP 等裸机网络栈（UDP 回环）
+ *   注意：不能只看「不是 Windows 就是 POSIX」—— ESP32 走的是 lwIP 的
+ *   POSIX 风格 socket API，但没有 pipe()。
  *
  * 结构：
  *   wake_r —— 读端（被 select 监听）
@@ -276,8 +285,17 @@ static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
  * 两端都设成非阻塞：排空信号时不能阻塞（poll 线程持有链路）。
  */
 #if defined(_WIN32) || defined(_WIN64)
+#define MRPC_TCP_WAKE_UDP 1
+#elif defined(__unix__)
+#define MRPC_TCP_WAKE_UDP 0
+#else
+/* ESP32 / lwIP / 其它裸机网络栈 */
+#define MRPC_TCP_WAKE_UDP 1
+#endif
 
-/* Windows：UDP 回环 socket 对 */
+#if MRPC_TCP_WAKE_UDP
+
+/* UDP 回环 socket 对（Windows / lwIP / 其它） */
 static int wake_channel_create(int *out_r, int *out_w)
 {
     int r;
@@ -365,7 +383,7 @@ static void wake_channel_signal(int w)
     (void)send(w, (const char *)&b, 1, 0);
 }
 
-#else /* POSIX */
+#else /* POSIX 且有 pipe() */
 
 /* POSIX：pipe()，可靠不丢 */
 static int wake_channel_create(int *out_r, int *out_w)

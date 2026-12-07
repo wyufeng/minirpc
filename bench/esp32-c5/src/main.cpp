@@ -56,6 +56,7 @@
 #include "mrpc_service.h"
 #include "minirpc.pb.h"
 #include "bench_codec.h"
+#include "tcp_server.h"
 
 #include <pb_encode.h>
 
@@ -86,6 +87,26 @@ static void out_write(const char *s, size_t n)
 static void bench_print(const char *fmt, ...)
 {
     char line[320];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(line, sizeof(line), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    if (n >= (int)sizeof(line)) {
+        n = (int)sizeof(line) - 1;
+    }
+    out_write(line, (size_t)n);
+}
+
+/*
+ * TCP server 模式的日志。
+ * 走同一套 out_write（UART0 + USB CDC），格式与 bench_print 一致。
+ */
+void c5_log(const char *fmt, ...)
+{
+    char line[256];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(line, sizeof(line), fmt, ap);
@@ -234,7 +255,13 @@ int mrpc_impl_Device_scanStart(minirpc_IntResult *result)
     /*
      * 耗时方法（IDL 里标了 mrpc_async）：impl 必须线程安全。
      * 本实现不碰任何共享状态，因此天然线程安全。
+     *
+     * 这里用 vTaskDelay 而不是忙等自旋：
+     * C5 是单核，「并发」是真并发不是真并行，
+     * 异步化的价值就在于**耗时方法 sleep 时把 CPU 让给别的任务**。
+     * 忙等会把唯一那颗核占死，反而看不到异步化的收益。
      */
+    vTaskDelay(pdMS_TO_TICKS(MRPC_C5_SLOW_MS));
     result->code = 0;
     return MRPC_OK;
 }
@@ -270,7 +297,9 @@ int mrpc_impl_Motor_calibrate(minirpc_IntResult *result)
     /*
      * 耗时方法（IDL 里标了 mrpc_async）：impl 必须线程安全。
      * 本实现不碰任何共享状态，因此天然线程安全。
+     * vTaskDelay 让出 CPU —— 见 scanStart 的说明。
      */
+    vTaskDelay(pdMS_TO_TICKS(MRPC_C5_SLOW_MS));
     result->code = 0;
     return MRPC_OK;
 }
@@ -861,6 +890,19 @@ static void run_micro_bench(void)
  * 做成可重复执行：板子复位后 setup() 立刻跑完，串口监视器往往来不及打开，
  * 所以 loop() 里每隔几秒重跑一轮，方便随时抓到一份完整数据。
  */
+/*
+ * 运行模式：
+ *   MRPC_C5_MODE_TCP_SERVER → 起 TCP server，等上位机连进来（并发联调用）
+ *   否则                    → 跑原来的共享内存基准（编码性能实测）
+ *
+ * 用编译宏切换而不是运行时菜单：联调时要在串口上直接看到 server 起来，
+ * 任何交互都只会拖慢流程。
+ */
+#ifndef MRPC_C5_MODE_TCP_SERVER
+#define MRPC_C5_MODE_TCP_SERVER 0
+#endif
+
+#if !MRPC_C5_MODE_TCP_SERVER
 static void run_all(void)
 {
     calibrate();
@@ -868,6 +910,7 @@ static void run_all(void)
     run_phase(false, "A：WIRE（布局哈希不一致 → 协商自动降级）");
     run_phase(true, "B：LAYOUT（布局哈希一致 → 协商通过，直投生效）");
 }
+#endif
 
 void setup()
 {
@@ -879,9 +922,35 @@ void setup()
 
     bench_print("\n===========================================================\n");
     bench_print(" minirpc 实测 @ ESP32-C5  (RISC-V 单核 @ %u MHz)\n", (unsigned)ESP.getCpuFreqMHz());
+#if MRPC_C5_MODE_TCP_SERVER
+    bench_print(" TCP server 模式（适配层自唤醒 + FreeRTOS OSAL）\n");
+#else
     bench_print(" 双 FreeRTOS 任务 + 共享内存槽位链路，模拟核间通信\n");
+#endif
     bench_print("===========================================================\n");
 
+#if MRPC_C5_MODE_TCP_SERVER
+    /*
+     * TCP server 模式：
+     *   - 业务状态互斥量（异步化后 impl 可能并发进入）
+     *   - 起 TCP server（连 WiFi → listen → accept 任务）
+     *
+     * 异步化的关键链路在这里闭环：
+     *   耗时方法在 worker 任务里 vTaskDelay（让出 CPU），
+     *   跑完敲 minirpc_tcp_link_wake() 叫醒 poll 任务，
+     *   poll 任务立刻扫 job 池把响应发出去。
+     */
+    g_state_mutex = xSemaphoreCreateMutex();
+    if (g_state_mutex == NULL) {
+        bench_print("!! 初始化失败\n");
+        return;
+    }
+
+    if (!mrpc_c5_tcp_server_start()) {
+        bench_print("!! TCP server 启动失败\n");
+        return;
+    }
+#else
     calibrate();
 
     /* 共享内存链路 */
@@ -906,12 +975,18 @@ void setup()
     }
 
     run_all();
+#endif
 }
 
 void loop()
 {
+#if MRPC_C5_MODE_TCP_SERVER
+    /* TCP server 常驻：accept 任务自己跑，这里只保活 */
+    delay(1000);
+#else
     /* 每 5 秒重跑一轮，方便串口监视器随时接入抓取 */
     delay(5000);
     bench_print("\n<<< 重跑一轮 >>>\n");
     run_all();
+#endif
 }

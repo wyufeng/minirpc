@@ -58,15 +58,23 @@
  *    唤醒是**电平触发**的：信号字节留在通道里直到被读走，
  *    因此「信号先到、poll 后进 select」也不会丢唤醒。
  *
- *    通道实现（跨平台统一用 UDP 回环 socket 对，不用 pipe）：
- *      POSIX  有 pipe()，但 Windows 没有 → 两套实现会让移植层多一处分支；
- *      ESP32  的 lwIP 也没有可靠的 pipe() + select 组合。
- *      UDP 回环在 POSIX / Winsock / lwIP 上语义完全一致，
- *      只有 socket 错误码的取法不同（已有 MRPC_TCP_EWOULDBLOCK 宏兜着）。
- *      wake_r = 绑定在 127.0.0.1 上的读端（被 select 监听）；
- *      wake_w = connect 到该端口的写端（worker 往这里发一个字节）。
+ *    通道实现（按平台分两种）：
+ *      POSIX 且有 pipe()（Linux / macOS / WSL）→ pipe()，**可靠**，信号字节不会丢；
+ *      Windows / ESP32(lwIP) / 其它             → UDP 回环 socket 对，best-effort。
+ *      注意 ESP32 必须走 UDP：ESP-IDF **不提供** pipe() 实现。
+ *      UDP 路径理论上可能丢一个 datagram（回环实际丢包率极低），
+ *      丢了的后果**只是延迟变大**（退回「等 recv 超时再扫 job 池」），
+ *      不会出错、不会丢响应。
+ *      wake_r = 读端（被 select 监听）；wake_w = 写端（worker 往这里发一个字节）。
  *      创建失败时退化为「不启用唤醒」（wake_r = wake_w = -1），
  *      此时链路只靠 recv 超时返回，行为退化但不崩。
+ *
+ *    关键取舍：**唤醒优先于数据**。
+ *      被唤醒时先返回（框架立刻去扫 job 池发响应），数据留到下一轮再取。
+ *      理由：数据留在 socket 缓冲里不会丢，下一轮 poll 自然取到；
+ *      反过来若先取数据，而这一帧恰好是半包，recv_frame_view 会在内部
+ *      继续循环等下一段 —— 这期间唤醒信号就被「顺带」消耗掉了，
+ *      job 的响应会被拖到下一个 recv 超时（500ms 级）才发出。
  *
  * 线程模型
  * --------
@@ -123,9 +131,12 @@ typedef struct {
     /*
      * 自唤醒通道（适配层内部使用，框架不感知）。
      *
-     * 实现：UDP 回环 socket 对（跨平台统一，不用 pipe —— Windows/lwIP 没有）。
-     *   wake_r —— 绑定在 127.0.0.1 上的读端（被 select 监听）
-     *   wake_w —— connect 到该端口的写端（worker 往这里发一个字节）
+     * 实现按平台分两种：
+     *   POSIX 且有 pipe() → pipe()（可靠，信号字节不会丢）
+     *   其它（Windows / ESP32-lwIP）→ UDP 回环 socket 对（best-effort）
+     *
+     *   wake_r —— 读端（被 select 监听）
+     *   wake_w —— 写端（worker 往这里发一个字节）
      *
      * 约定：wake_r == -1 表示本平台未启用唤醒通道，
      * 此时 recv_frame_view 退化为「只等 socket 可读」。
