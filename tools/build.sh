@@ -70,7 +70,7 @@ echo "== 编译与运行 C 测试 =="
 if command -v gcc >/dev/null 2>&1; then
     bash tools/compile.sh
 elif command -v wsl >/dev/null 2>&1; then
-    # Git Bash 的 /d/PARA/... ↔ WSL 的 /mnt/d/PARA/...
+    # Git Bash 的 /d/... ↔ WSL 的 /mnt/d/...
     WIN_PATH="$(pwd -W)"
     DRIVE="$(printf '%s' "${WIN_PATH:0:1}" | tr 'A-Z' 'a-z')"
     WSL_PATH="/mnt/$DRIVE${WIN_PATH:2}"

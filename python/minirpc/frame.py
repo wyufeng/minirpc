@@ -65,10 +65,7 @@ class ParseResult(IntEnum):
 
 
 def crc16(data: bytes) -> int:
-    """CRC16：多项式 0x1021，初值 0xEF4A，不反射，无最终异或。
-
-    与 eRPC 的 Crc16 实现一致（仅初值改为显式传入以便两端对照）。
-    """
+    """CRC16：多项式 0x1021，初值 0xEF4A，不反射，无最终异或。"""
     crc = CRC16_INIT
     for byte in data:
         crc ^= byte << 8

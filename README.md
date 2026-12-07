@@ -50,7 +50,7 @@ minirpc/
 │   └── scripts/            #   pre_build.py（编译前代码生成）/ capture.py（串口采集）
 ├── third_party/nanopb/ # vendored nanopb 0.4.9.3 运行时（含生成器）
 ├── tools/              # build.sh / compile.sh / gen.py
-└── docs/               # 架构设计与各阶段决策记录
+└── docs/               # 架构设计与实测报告
 ```
 
 **框架与测试工程的分界**：仓库根目录的 `include/` `src/` `python/minirpc/` `tools/`
@@ -258,8 +258,7 @@ C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python �
 - [架构设计](docs/架构设计.md) —— 需求约束、关键决策、模块划分
 - [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) —— WIRE vs LAYOUT 的真实芯片数据与调试期优势
 
-> 项目的决策过程记录（选型拍板、逐版修订与取舍理由）属于内部工程记录，
-> 不随源码仓库分发，存放在项目知识库中。
+> 项目的决策过程记录（选型拍板与取舍理由）属于内部工程记录，不随源码仓库分发。
 
 ---
 

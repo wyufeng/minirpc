@@ -16,8 +16,8 @@ minirpc 代码生成器（descriptor 驱动）
                                                     bench/esp32-c5/gen/mrpc_service.{h,c}
                                                     bench/esp32-c5/gen/python/minirpc_gen/mrpc_types.py
 
-本脚本**不再解析任何自研 IDL**。唯一的事实来源是 protoc 产出的
-FileDescriptorSet，方法号与实现归属从自定义 option 里读：
+本脚本只读 protoc 产出的 FileDescriptorSet，唯一的事实来源是它，
+方法号与实现归属从自定义 option 里读：
 
     option (minirpc.mrpc_method_id) = 3;   → 显式方法号
     option (minirpc.mrpc_remote) = true;   → 该方法在远端实现

@@ -23,7 +23,6 @@
  *  3. 固定 12 字节，无变长字段，无对齐填充。
  *
  * CRC16 参数：多项式 0x1021，初值 0xEF4A，不反射，无最终异或。
- * （与 eRPC 的 Crc16 实现一致，便于与既有系统对照。）
  */
 
 #ifndef MINIRPC_FRAME_H
@@ -43,16 +42,14 @@ extern "C" {
 
 /*
  * 单帧上限。payload 最大长度 = MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE。
- * 默认 256 字节（含帧头），payload 上限 244 字节。
- * 与 eRPC 的 ERPC_DEFAULT_BUFFER_SIZE=256（payload <= 250）对齐，
- * 且 244 < 256，满足预研笔记里「protobuf 单包 < 256B」的档位要求。
- * 需要更大时在编译期覆盖 -DMRPC_MAX_FRAME_SIZE=...。
+ * 默认 256 字节（含帧头），payload 上限 244 字节 —— 控制在 256B 以内，
+ * 保证 protobuf 单包不超过一个帧。需要更大时在编译期覆盖 -DMRPC_MAX_FRAME_SIZE=...。
  */
 #ifndef MRPC_MAX_FRAME_SIZE
 #define MRPC_MAX_FRAME_SIZE 256u
 #endif
 
-/* CRC16 初值，与 eRPC Crc16 默认值一致 */
+/* CRC16 初值 */
 #define MRPC_CRC16_INIT 0xEF4Au
 
 /* 帧类型 */
