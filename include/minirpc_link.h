@@ -112,7 +112,13 @@ typedef struct {
     uint8_t hello_acked;       /* 1 = 已回应过对端握手 */
 } mrpc_negotiation;
 
-/* 端点初始化协商状态（local_layout_hash 传 0 表示用生成器默认值） */
+/*
+ * 端点初始化协商状态。
+ *
+ * local_layout_hash 传本端布局哈希。**传 0 不会替换成生成器默认值**，
+ * 核心层不依赖生成代码，0 就是 0 → 与对端哈希必然不一致 → layout_ok=0 → 只走 WIRE。
+ * 要启用 LAYOUT 请显式传 MRPC_LAYOUT_HASH（见 gen/mrpc_service.h）。
+ */
 void mrpc_negotiation_init(mrpc_negotiation *neg, uint32_t local_layout_hash);
 
 /*

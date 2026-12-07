@@ -23,6 +23,7 @@
 | 编码协商 | 6 字节 HELLO 握手协商能力位与布局哈希，哈希不一致自动降级 WIRE 而非拒服务 |
 | 零拷贝直投 | 同架构同 ABI 下，nanopb 生成的定长 POD 结构体可按内存布局直接投递，省一次序列化 |
 | 原地解码 | `mrpc_dispatch_view` 直接在链路缓冲上 `pb_decode`，省一次 memcpy |
+| 芯片实测 | ESP32-C5 实测：LAYOUT 服务端热路径 **20.55×**，端到端 RTT **-24%**、p99 **-28%**（见下） |
 | 跨语言一致 | C(nanopb) 与 Python(protobuf) 的字节级一致性由测试向量强制保证 |
 | 代码生成 | `.proto` 单一声明源，protoc + nanopb 插件 + 自研 descriptor 驱动生成器产出 C / Python stub |
 
@@ -40,6 +41,7 @@ minirpc/
 ├── gen/                # 生成产物：C 方法表与类型化适配层（由 tools/gen.py 产出）
 ├── python/minirpc/     # Python 客户端 + protobuf 绑定 + 生成的类型打包函数
 ├── tests/              # C / Python 测试与跨语言黄金向量
+├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
 ├── third_party/nanopb/ # vendored nanopb 0.4.9.3 运行时（含生成器）
 ├── tools/              # build.sh / compile.sh / gen.py
 └── docs/               # 架构设计与各阶段决策记录
@@ -147,6 +149,80 @@ use_layout = method->layout_capable
 
 ---
 
+## 性能实测（ESP32-C5）
+
+实测工程在 [`bench/esp32-c5/`](bench/esp32-c5/)，原始采集数据
+[`bench/esp32-c5/results/2026-12-07-c5-bench.txt`](bench/esp32-c5/results/2026-12-07-c5-bench.txt)，
+完整分析见 **[docs/实测-ESP32-C5性能基线.md](docs/实测-ESP32-C5性能基线.md)**。
+
+硬件：ESP32-C5-DevKitC-1，单核 RISC-V @240 MHz。
+测法：两个 FreeRTOS 任务（客户端 prio 3 / 服务端 prio 2）+ 双缓冲共享内存槽位链路，
+模拟异构多核的核间通信；编码路径靠**真实协商机制**切换
+（客户端用不同布局哈希 → `layout_ok=0` 自动降 WIRE；双方同哈希 → 直投生效）。
+
+### 服务端热路径编解码（微基准，4 轮平均，ns/op）
+
+| 方法 | WIRE | LAYOUT | 加速 |
+|---|---:|---:|---:|
+| getInfo | 14162.9 | 449.7 | **31.50×** |
+| scanGet | 14907.2 | 611.7 | **24.37×** |
+| setLed | 14000.9 | 595.0 | **23.53×** |
+| getSpeed | 4908.8 | 287.5 | **17.07×** |
+| setSpeed | 8767.8 | 545.5 | **16.07×** |
+| scanStart | 3076.7 | 287.5 | **10.70×** |
+| calibrate | 3072.6 | 287.4 | **10.69×** |
+| **合计** | **8991.6** | **437.6** | **20.55×** |
+
+### 端到端 RPC 往返（µs）
+
+| 方法 | WIRE RTT 均值 | LAYOUT RTT 均值 | Δ | WIRE p99 | LAYOUT p99 | Δ | 服务端耗时 Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| getInfo | 63.51 | 48.34 | **-24%** | 82.43 | 59.68 | **-28%** | **-39%** |
+| setLed | 64.09 | 48.20 | -25% | 76.36 | 58.48 | -23% | -41% |
+| scanGet | 63.20 | 48.36 | -23% | 74.20 | 58.45 | -21% | -39% |
+| calibrate | 50.78 | 47.98 | -6% | 61.87 | 57.65 | -7% | -11% |
+
+**数据自洽性**：微基准 getInfo 差值 13.71 µs vs 端到端服务端耗时差值 14.60 µs，
+两条独立测量路径给同一量级（相差 6%），数字可信。
+
+### 三条必须知道的结论
+
+1. **LAYOUT 省 CPU 不省带宽**。`getInfo` 载荷 LAYOUT 40 B > WIRE 28 B，
+   字符串字段差距更大。这是「用内存空间换 CPU」的必然代价。
+   核间共享内存场景带宽不是瓶颈 → 划算；串口等带宽瓶颈场景 → 应按消息类型选。
+2. **LAYOUT 路径仍有 ~23 µs 固定开销**（2 次上下文切换 + 槽位搬运 + 帧构建/CRC16 + 互斥量），
+   是编解码（0.44 µs）的 50 倍 → **下一步该压帧构建/CRC16/跨任务唤醒，不是继续压编解码**。
+3. **LAYOUT 在调试期还有实打实的好处**：载荷就是结构体内存镜像，
+   调试器里直接把指针 cast 成结构体就能看字段值，不需要手工解 protobuf varint：
+
+   ```
+   (gdb) p *(minirpc_DeviceInfo *)payload
+   $1 = {model = 4660, name = "servo-0", temp = 36.5}
+   ```
+
+   加上「载荷长度必须严格等于 `layout_args_size`」的硬校验，
+   字节数不对会立刻 `MRPC_ERR_DECODE` 失败，不会像 WIRE 那样静默解出错误值。
+   代价是这条优势**只在同 ABI 下成立**——跨架构必须用 WIRE，
+   所以它不能作为选 LAYOUT 的唯一理由。
+
+### 复现
+
+```bash
+python -m venv tools/.venv-gen
+tools/.venv-gen/Scripts/pip install protoc-wheel-0==25.3 nanopb==0.4.9.3 protobuf==5.29.3
+cd bench/esp32-c5
+pio run                                              # 编译（自动跑代码生成）
+pio run -t upload --upload-port COM6                 # 烧写 C5 mini
+pip install pyserial && python scripts/capture.py COM6 results/out.txt 25
+```
+
+> 工程用 **PRE 型 extra_script + `env.BuildSources()`** 接入源码：
+> Windows 无符号链接权限（`WinError 1314`），`symlink://` 不可用；
+> 且 `BuildSources(variant_dir, src_dir, src_filter)` 只有 3 个参数
+> （SCons 自动注入 `env`），必须在 PRE 阶段调用。
+
+---
+
 ## 测试
 
 | 测试 | 内容 |
@@ -155,6 +231,8 @@ use_layout = method->layout_capable
 | `tests/test_frame.c` | 帧格式层 C / Python 字节一致性（268 项） |
 | `tests/test_wire.c` | **C(nanopb) 与 Python(protobuf) 逐字节一致**（71 项）+ 畸形输入拒绝 |
 | `tests/test_client.py` | Python 客户端端到端：调用、编解码、错误响应、超时、oneway（16 项） |
+| `tests/bench_codec.c` | 编解码基准核心（平台无关），由 `bench/esp32-c5/` 驱动 |
+| `bench/esp32-c5/` | ESP32-C5 芯片实测工程（PlatformIO）：微基准 + 双任务端到端 + 共享内存链路 |
 
 `test_wire` 的核心做法：Python 侧用 protobuf 运行时产出黄金向量，
 C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python 的字节**逐字节相同**。
@@ -165,6 +243,7 @@ C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python �
 ## 文档
 
 - [架构设计](docs/架构设计.md) —— 需求约束、关键决策、模块划分
+- [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) —— WIRE vs LAYOUT 的真实芯片数据与调试期优势
 - [决策：序列化选型 nanopb](docs/决策-2026-12-06-序列化选型nanopb.md)
 - [决策：核间零拷贝与类型化传输层](docs/决策-2026-12-06-核间零拷贝与类型化传输层.md)
 - [决策：编解码切换 nanopb WIRE](docs/决策-2026-12-06-编解码切换nanopb-wire.md)

@@ -79,8 +79,11 @@ struct mrpc_endpoint {
 /*
  * 初始化端点。
  *
- * local_layout_hash 传 0 表示使用生成器给出的默认布局哈希
- * （编译期常量，两侧一致则允许 LAYOUT）。
+ * local_layout_hash 传本端的消息布局哈希（两侧一致才允许 LAYOUT 直投）。
+ * **传 0 不等于「用生成器默认值」**——核心层不依赖生成代码，0 就是 0，
+ * 会对端哈希必然不一致，协商结果 layout_ok=0，即只走 WIRE。
+ * 想启用 LAYOUT 必须显式传 MRPC_LAYOUT_HASH：
+ *     mrpc_endpoint_init_ex(ep, "ep", link, ops, MRPC_LAYOUT_HASH);
  */
 void mrpc_endpoint_init(mrpc_endpoint *ep, const char *name, mrpc_link *link,
                          const mrpc_link_ops *ops);
