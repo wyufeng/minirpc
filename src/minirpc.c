@@ -111,6 +111,22 @@ void mrpc_endpoint_init(mrpc_endpoint *ep, const char *name, mrpc_link *link,
     mrpc_endpoint_init_ex(ep, name, link, ops, 0u);
 }
 
+void mrpc_endpoint_init_client_ex(mrpc_endpoint *ep, const char *name, mrpc_link *link,
+                                  const mrpc_link_ops *ops, uint32_t local_layout_hash,
+                                  const mrpc_client_codec *client_codec)
+{
+    mrpc_endpoint_init_ex(ep, name, link, ops, local_layout_hash);
+    if (ep != NULL) {
+        ep->client_codec = client_codec;
+    }
+}
+
+void mrpc_endpoint_init_client(mrpc_endpoint *ep, const char *name, mrpc_link *link,
+                                const mrpc_link_ops *ops, const mrpc_client_codec *client_codec)
+{
+    mrpc_endpoint_init_client_ex(ep, name, link, ops, 0u, client_codec);
+}
+
 uint16_t mrpc_endpoint_alloc_req_id(mrpc_endpoint *ep)
 {
     if (ep == NULL) {
@@ -128,8 +144,14 @@ uint16_t mrpc_endpoint_alloc_req_id(mrpc_endpoint *ep)
          * mrpc_endpoint_track(ep, rid, NULL) 是合法的（调用方不需要上下文），
          * 此时 find() 返回 NULL，但该 req_id 实际已被占用，
          * 靠 find() 判断会把它重复分配出去（M-4）。
+         *
+         * **两张表都要避开**（设计契约决策四：req_id 在端点内唯一）：
+         *   pending_*  —— 本端点作为服务端时待处理的请求
+         *   inflight[]  —— 本端点作为客户端时已发出、尚未回来的调用
+         * 同一端点同时扮演两侧时，两套编号空间若独立，分配器会发出重复
+         * req_id，响应将无法配对（要么错配，要么被当成超时）。
          */
-        if (!mrpc_endpoint_is_tracked(ep, rid)) {
+        if (!mrpc_endpoint_is_tracked(ep, rid) && !mrpc_client_req_id_in_use(ep, rid)) {
             return rid;
         }
     }
@@ -676,7 +698,24 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
             }
         }
         /*
-         * 本端点直接收到的响应：按 req_id 找回原请求，并把载荷投递出去。
+         * 2) 客户端在途表：本端点作为客户端发起的调用，响应直接回到本端点。
+         *
+         * 查找顺序固定为 fwd → 客户端在途表 → 服务端 pending 表
+         * （设计契约 §2.5）。三张表都以 req_id 为键，靠顺序区分归属：
+         *   fwd     —— 从核回给主核的响应（要还原 req_id 并原路返回）
+         *   inflight—— 本端点作为客户端发出去的请求
+         *   pending —— 本端点作为服务端收到的请求
+         */
+        if (mrpc_client_deliver_response(ep, req_id, type, payload, payload_len)) {
+            /*
+             * 已由客户端完成回调消费。
+             * 载荷指针指向帧内缓冲，**仅在回调执行期间有效** —— 这里不做拷贝，
+             * 回调返回后 payload 即失效（与 mrpc_frame_view 的约定一致）。
+             */
+            return MRPC_OK;
+        }
+        /*
+         * 3) 服务端 pending 表：本端点直接收到的响应。
          *
          * 早期版本找到 ctx 后只做 untrack，**载荷整个丢掉**，
          * 框架本体因此无法完成一次请求/响应闭环（见 M-3）。
@@ -726,9 +765,16 @@ int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd)
     memset(&view, 0, sizeof(view));
     int rc = ep->ops->recv_frame_view(ep->link, &view);
     if (rc != MRPC_OK) {
+        /*
+         * 本轮没有数据，但**仍然要扫描在途表**：
+         * 超时回收不能只在「收到帧」时发生，否则链路安静下来后
+         * 超时的调用永远等不到回调（调用方会一直挂着）。
+         */
+        mrpc_client_expire(ep);
         return rc;
     }
     if (view.frame == NULL || view.frame_len == 0) {
+        mrpc_client_expire(ep);
         return MRPC_ERR_TIMEOUT;
     }
 
@@ -738,5 +784,8 @@ int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd)
     if (ep->ops->on_view_consumed != NULL) {
         ep->ops->on_view_consumed(ep->link);
     }
+
+    /* 每轮 poll 结束时回收超时的客户端调用（设计契约 §2.6） */
+    mrpc_client_expire(ep);
     return rc;
 }

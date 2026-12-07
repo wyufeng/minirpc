@@ -55,3 +55,16 @@ class ServiceCodec(Protocol):
     def unpack_ret(self, method: str, data: bytes) -> Any:
         """响应负载字节 → 返回值对象。"""
         ...
+
+    # 服务端需要（**可选**，RpcServer 构造时校验存在性）：
+    #
+    #   def unpack_args(self, method: str, data: bytes) -> Mapping[str, Any]: ...
+    #   def pack_ret(self, method: str, result: Any) -> bytes: ...
+    #
+    # 这两个方法**故意不写进 Protocol 的必选方法集**：
+    # Protocol 是 @runtime_checkable 的，一旦写进去，
+    # isinstance(codec, ServiceCodec) 就会要求它们存在，
+    # 现有的客户端侧实现（只有 pack_args / unpack_ret）会全部判定失败。
+    # 因此服务端方向由 RpcServer 在构造时用 hasattr 单独校验，
+    # 缺哪个就报哪个，错误信息更明确。
+

@@ -23,6 +23,15 @@
 #include "minirpc_frame.h"
 #include "minirpc_link.h"
 
+/*
+ * 客户端方向（异步调用）的接口：mrpc_client_codec / mrpc_call_async /
+ * 在途表 / mrpc_endpoint_set_time。
+ *
+ * 它同时提供 mrpc_endpoint 的前置 typedef（minirpc_client.h 里只声明一次，
+ * 避免 C99 重复 typedef 告警）。
+ */
+#include "minirpc_client.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -76,8 +85,6 @@ extern "C" {
 
 /* ------------------------------------------------------------ 端点 */
 
-typedef struct mrpc_endpoint mrpc_endpoint;
-
 /* 转发目标描述：请求需要转发到哪个端点 */
 typedef struct {
     mrpc_endpoint *target; /* 目标端点 */
@@ -124,6 +131,32 @@ struct mrpc_endpoint {
      * 而是按 req_id 找回原请求的 ctx 并回调出去。
      */
     mrpc_response_handler on_response;
+
+    /* ------------------------------------------------------------ 客户端方向 */
+
+    /*
+     * 客户端在途表：本端点作为**客户端**发起、尚未收到响应的调用。
+     *
+     * 与上面的 pending_* 表是两张不同的表（pending_* 是「本端点作为服务端
+     * 时待处理的请求」），但都是 req_id 键 —— 设计契约决策四要求
+     * req_id 在端点内唯一，所以 mrpc_endpoint_alloc_req_id() 必须同时避开两张表。
+     *
+     * 容量复用 MRPC_MAX_PENDING：语义一致 —— 同一端点同时在途的
+     * 服务端请求与客户端请求总数上限。
+     *
+     * 槽位的占用标记是条目内的 used 字段（单一事实源），
+     * 不再另设一份平行的 inflight_used[] 数组，避免两份状态不同步。
+     */
+    mrpc_inflight_entry inflight[MRPC_MAX_PENDING];
+
+    /* 客户端编解码适配层（NULL = 本端点不做客户端） */
+    const mrpc_client_codec *client_codec;
+
+    /* 客户端调用默认超时（毫秒）。0 = 使用编译期默认 MRPC_DEFAULT_CALL_TIMEOUT_MS */
+    uint32_t call_timeout_ms;
+
+    /* 端点时钟（毫秒）：由上层用 mrpc_endpoint_set_time() 周期性刷新 */
+    uint32_t now_ms;
 };
 
 /*
@@ -139,6 +172,23 @@ void mrpc_endpoint_init(mrpc_endpoint *ep, const char *name, mrpc_link *link,
                          const mrpc_link_ops *ops);
 void mrpc_endpoint_init_ex(mrpc_endpoint *ep, const char *name, mrpc_link *link,
                            const mrpc_link_ops *ops, uint32_t local_layout_hash);
+
+/*
+ * 初始化一个**同时具备客户端能力**的端点。
+ *
+ * 这是 mrpc_endpoint_init_ex 的变体：额外注入客户端编解码适配层。
+ * 旧的 init / init_ex 签名与行为**完全不变**（不注入 codec，client_codec 为 NULL）。
+ *
+ * client_codec 传 NULL 等价于 mrpc_endpoint_init_ex(ep, name, link, ops, 0)：
+ * 本端点只做服务端。codec 的生命周期由调用方保证（框架只存指针）。
+ */
+void mrpc_endpoint_init_client(mrpc_endpoint *ep, const char *name, mrpc_link *link,
+                                const mrpc_link_ops *ops, const mrpc_client_codec *client_codec);
+
+/* 同上，但可指定本端布局哈希（两侧一致才允许 LAYOUT 直投） */
+void mrpc_endpoint_init_client_ex(mrpc_endpoint *ep, const char *name, mrpc_link *link,
+                                  const mrpc_link_ops *ops, uint32_t local_layout_hash,
+                                  const mrpc_client_codec *client_codec);
 
 /* 分配本端点的一个 req_id（端点私有空间，自动跳过在途的） */
 uint16_t mrpc_endpoint_alloc_req_id(mrpc_endpoint *ep);
@@ -279,8 +329,10 @@ int mrpc_method_table_check(void);
  *
  * - HANDSHAKE：更新协商状态（能力位 / 布局哈希），必要时回应
  * - REQUEST：本地方法直接执行并回响应；remote 方法或路由命中则转发
- * - RESPONSE / ERROR：先查转发映射（命中则还原 req_id 并从宿主端点的链路原路返回），
- *   否则按 req_id 找回原请求并把载荷投递给端点的 on_response 回调
+ * - RESPONSE / ERROR：查找顺序为
+ *     1) 转发映射表（命中则还原 req_id 并从宿主端点的链路原路返回）
+ *     2) 客户端在途表（命中则摘除条目并触发 mrpc_call_cb 回调）
+ *     3) 服务端 pending 表（按 req_id 找回原请求并投递 on_response 回调）
  *
  * frame 指向一整帧（帧头 + payload），视图内有效。
  * 返回 MRPC_OK 表示已处理。
@@ -302,6 +354,8 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
  * 从链路取一帧并分发（视图路径的标准入口）。
  *
  * 取到帧 → dispatch → 归还视图（调用链路的 on_view_consumed）。
+ * 无论本轮有没有数据，最后都会扫描客户端在途表：
+ * 超时条目被摘除并以 status=MRPC_ERR_TIMEOUT 触发完成回调。
  * 返回 MRPC_OK 表示已处理；MRPC_ERR_TIMEOUT 表示本轮没有数据。
  */
 int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd);
