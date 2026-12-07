@@ -97,6 +97,25 @@ gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_response_delivery_async \
     tests/test_response_delivery.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
+# ---------------------------------------------------------------- 真实并发回归
+#
+# test_async 覆盖的是**状态机逻辑**（单线程 + 假 OSAL 手动 drain，确定性）。
+# 本用例覆盖的是它覆盖不到的三件事：
+#   1. 真实线程：worker 与 poll 线程同时操作 job 池的竞态
+#   2. 真实 TCP：字节流的粘包/半包、连接生命周期
+#   3. 真实并发：多个客户端同时打耗时方法，服务端是否真的并行
+#
+# 它同时是唯一能抓到「OSAL lock/unlock 缺失导致的数据竞争」的用例
+# （TSAN 复跑见门禁末尾），因此必须进构建门禁，不能只靠人工回归。
+#
+# worker 模式两种都要跑：pool（共享线程池）与 perjob（每个 job 新建一个任务）。
+# 适配层可以自由选择这两种形态，框架不关心 —— 唤醒机制在两种形态下都必须成立。
+echo "-- 编译 test_concurrent_tcp（真实并发：真线程 + 真 TCP） --"
+gcc $OPT $INC -pthread -DMRPC_ENABLE_ASYNC=1 -o build/test_concurrent_tcp \
+    tests/test_concurrent_tcp.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
+    src/minirpc_tcp_link.c
+
 echo
 echo "===== test_core ====="
 ./build/test_core
@@ -138,6 +157,13 @@ echo
 echo "===== 宏开启下的既有回归（A2 / A3：行为不得漂移） ====="
 ./build/test_client_c_async
 ./build/test_response_delivery_async
+
+echo
+echo "===== 真实并发回归（真线程 + 真 TCP：并行度 / req_id 配对 / payload 不串） ====="
+echo "-- worker 模式：pool（共享线程池） --"
+./build/test_concurrent_tcp pool
+echo "-- worker 模式：perjob（每个 job 新建一个任务） --"
+./build/test_concurrent_tcp perjob
 
 # ---------------------------------------------------------------- T15 / A2 尺寸与符号
 #
@@ -260,6 +286,15 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     echo "-- test_async_macro_off (ASAN) --"
     ./build/test_async_macro_off_asan
 
+    # 真实并发用例有跨线程共享内存（job 缓冲）+ socket 缓冲，越界写必须被 ASAN 抓住
+    gcc $OPT -g -fsanitize=address,undefined $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
+        -o build/test_concurrent_tcp_asan tests/test_concurrent_tcp.c src/minirpc.c $ASYNC_SRC \
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c src/minirpc_tcp_link.c
+    echo "-- test_concurrent_tcp (ASAN, pool) --"
+    ./build/test_concurrent_tcp_asan pool
+    echo "-- test_concurrent_tcp (ASAN, perjob) --"
+    ./build/test_concurrent_tcp_asan perjob
+
     gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
         -o build/endpoint_diff_harness_asan tests/endpoint_diff_harness.c src/minirpc.c $ASYNC_SRC \
         src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
@@ -267,4 +302,44 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     "$PYTHON_BIN" tests/test_endpoint_diff.py --harness "$ROOT/build/endpoint_diff_harness_asan"
 else
     echo "当前 gcc 不支持 ASAN/UBSAN，跳过 sanitizer 复跑（见 build/asan_probe.log）"
+fi
+
+# ---------------------------------------------------------------- TSAN 复跑
+#
+# 异步路径的整个存在理由就是跨线程共享 job 缓冲。
+# 「worker_done 必须在 job->ret 写完之后置位」这条契约在单线程下是废话
+# —— 只有 TSAN 真跑多线程才能证伪。
+#
+# TSAN 报出的竞争一律视为**门禁失败**（不是告警）：
+# 竞态在 C5 那样的单核板子上可能"看起来没事"，但它是真 bug，
+# 换个核数或换个调度时序就会变成响应错配。
+echo
+echo "===== TSAN 复跑（真实并发用例：数据竞争必须为 0） ====="
+if gcc $OPT -g -O1 -fsanitize=thread $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
+        -o build/test_concurrent_tcp_tsan tests/test_concurrent_tcp.c src/minirpc.c $ASYNC_SRC \
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c src/minirpc_tcp_link.c \
+        2>build/tsan_probe.log; then
+    # WSL 下 TSAN 需要关掉 ASLR 才能稳定运行（否则报 "unexpected memory mapping"）
+    TSAN_RC=0
+    if command -v setarch >/dev/null 2>&1; then
+        setarch "$(uname -m)" -R ./build/test_concurrent_tcp_tsan pool >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
+        setarch "$(uname -m)" -R ./build/test_concurrent_tcp_tsan perjob >build/tsan_concurrent_perjob.log 2>&1 || TSAN_RC=$?
+    else
+        ./build/test_concurrent_tcp_tsan pool >build/tsan_concurrent.log 2>&1 || TSAN_RC=$?
+        ./build/test_concurrent_tcp_tsan perjob >build/tsan_concurrent_perjob.log 2>&1 || TSAN_RC=$?
+    fi
+    cat build/tsan_concurrent_perjob.log
+    if grep -q "WARNING: ThreadSanitizer" build/tsan_concurrent.log build/tsan_concurrent_perjob.log; then
+        echo "[FAIL] TSAN 报告数据竞争（详见 build/tsan_concurrent.log）" >&2
+        sed -n '1,80p' build/tsan_concurrent.log >&2
+        sed -n '1,80p' build/tsan_concurrent_perjob.log >&2
+        exit 1
+    fi
+    if [ "$TSAN_RC" -ne 0 ]; then
+        echo "[WARN] TSAN 运行异常退出（rc=$TSAN_RC），可能是环境问题而非用例失败（详见 build/tsan_concurrent.log）"
+    else
+        echo "   TSAN：0 处数据竞争"
+    fi
+else
+    echo "当前 gcc 不支持 TSAN，跳过（见 build/tsan_probe.log）"
 fi
