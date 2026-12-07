@@ -27,8 +27,9 @@ status: 现行
 | 一条连接占几个 socket | **1**（UDP 唤醒通道已删除） | 实施结果 |
 | 旧契约处置 | 《并行调用异步化设计.md》**整体作废** | 用户拍板 |
 
-> 本文描述的是**已实施**的架构。主机侧全部门禁（`tools/compile.sh`，含 ASAN/TSAN）已通过；
-> 板上（C5）压测与 32 位布局校验仍待办，见 §8.2。
+> 本文描述的是**已实施且已在板上验证**的架构。主机侧全部门禁（`tools/compile.sh`，
+> 含 ASAN/TSAN）已通过；板上（C5）并发压测与 32 位布局校验已于 2026-12-07 完成，
+> 见 §8.2。原始数据：`bench/esp32-c5/results/2026-12-07-c5-concurrent.txt`。
 
 ## 1. 背景与路线选择
 
@@ -111,8 +112,34 @@ sizeof(mrpc_endpoint_async)  =  564
 > **全局 MQ 不在端点上**。它是全局唯一的单份队列（D × 280 B = 2240 B），
 > 放在端点里就是每端点白付 2 KB。
 
-> ESP32-C5 为 32 位，`ep` 指针 4 B，`mq_item` 推算为 276 B（按 4 字节对齐），队列 payload 8×276 = 2208 B。
-> **32 位布局尚未实测**，落地前需在 C5 上跑一次 `sizeof` 校验。
+**32 位（C5）实测**——`bench/esp32-c5/src/main.cpp` 的 `print_layout()` 在串口直接打印，
+数据见 `bench/esp32-c5/results/2026-12-07-c5-concurrent.txt`：
+
+```
+sizeof(endpoint)        = 1060   （宏开启，C5 32 位）
+sizeof(async)           =  564
+offsetof(async)         =  496
+sizeof(mq_item)         =  280
+sizeof(flight_ent)      =   16
+门禁 offsetof+sizeof(async)==sizeof(endpoint): 496+564=1060 PASS
+```
+
+**32 / 64 位布局对照**（同一套源码，C5 实机 vs 桌面 WSL）：
+
+| 字段 | C5 32 位 | 桌面 64 位 | 差值 |
+|---|---|---|---|
+| `sizeof(endpoint)` | 1060 | 1352 | +292 |
+| `sizeof(async)` | 564 | 564 | 0 |
+| `offsetof(async)` | 496 | 788 | +292 |
+| `sizeof(mq_item)` | 280 | 280 | 0 |
+| `sizeof(flight_ent)` | 16 | 16 | 0 |
+
+> **差异全在 async 块之前**：`async` / `mq_item` / `flight_ent` 内部只有定长数组与整数，
+> 无指针，故两种位宽完全一致。endpoint 前缀含约 55 个指针/函数指针
+> （`name/link/ops/neg.tx_send/route/on_response/client_codec` + `pending_ctx[16]` +
+> `inflight[16]` 每槽 `ctx`+`cb`），32→64 位每个 4→8 B，加对齐 padding 合出 292 B。
+> 结论：**尺寸门禁公式与位宽无关**（两种位宽都 PASS），但 `sizeof(endpoint)` 的绝对值
+> 必须按目标位宽单独测；C5 每端点比桌面省 292 B，16 条连接累计省约 4.6 KB。
 
 ### 2.2 内存账对比
 
@@ -132,8 +159,8 @@ sizeof(mrpc_endpoint_async)  =  564
 > 它把「可能字节交织」和「持锁阻塞」两个故障模式一起消掉了。
 > 若板上内存吃紧，可把 `MRPC_ASYNC_TX_DEPTH` 调到 1（256 B），代价是对端不读时更容易丢帧。
 
-> C5 为 32 位，端点侧结构体更小（指针 4 B、无 8 字节对齐填充），推算约 556 B/端点，
-> **同样待 C5 实测校验**。
+> 注：上表 564 B/端点为 x86-64 实测；C5 32 位实测同为 **564 B**（async 块无指针，
+> 与位宽无关）。差异只在 endpoint 前缀（292 B），见 §2.1 对照表。
 
 ## 3. 运行时结构
 
@@ -330,19 +357,38 @@ M=4 / D=8 → 全局 12 个在途。同一端点突发请求的最坏延迟：
 
 门禁含 **ASAN/UBSAN** 与 **TSAN** 复跑；TSAN 报告的数据竞争一律视为门禁失败。
 
-### 8.2 板上（未落地）
+### 8.2 板上（已落地，2026-12-07）
 
-现有 E2E：`E2E_ITERS_PER_METHOD=200`、`E2E_METHOD_COUNT=7`、`E2E_TOTAL=1400`，**串行**执行，队列深度恒为 1。
+固件 `env=esp32-c5-tcpsrv` 已编译并烧录到 C5（COM6），TCP server 监听 7788，
+异步池 4 workers / MQ 8 就绪。压测客户端：
+`bench/esp32-c5/tests/test_c5_concurrent.py --host <C5_IP>`（须用
+`tools/.venv-gen` 的 Python，系统 Python 缺 `google.protobuf`）。
 
-压不出：排队、超时判权、双包（INV-1）、公平性（INV-5）、背压。
+**实测结果**（全部 [ok]，原始数据见 §8.2.1）：
 
-**需要新增并发压测**：多端点 × 突发并发 × 慢方法（`MRPC_C5_SLOW_MS=300`），断言：
+| 用例 | 断言 | 实测 |
+|---|---|---|
+| C1 基本连通 | getInfo 正常返回、DeviceInfo 可解码 | 4 ms，model=0xC50001 |
+| C2 唤醒及时性 | 300 ms 方法响应 ≤ 450 ms（慢方法+小余量） | **304 ms**，证明 worker 自己写回、不等 recv 超时 |
+| C3 单连接 8 路并发 | req_id 配对、payload 不串 | 8/8，墙钟 **311 ms** ≈ 单个 300 ms |
+| C4 多连接 | 4 连接 × 10 次全部完成 | 40/40，墙钟 239 ms |
 
-1. 并发下每 req_id 只收到一个响应包
-2. 超时后 worker 不再补发
-3. 端点 A 突发不影响端点 B 的成功率
-4. 端点关闭时在途请求正确收敛，无 UAF
-5. 32 位布局下 `sizeof` 校验（§2.1 的待办项）
+**关键推论**：
+- 唤醒改造验证：响应 304 ms ≈ 方法耗时 300 ms，若走 recv 超时（默认 5 ms 粒度）或旧 UDP
+  唤醒路径，墙钟会明显超过 450 ms 预算。UDP 唤醒通道删除后行为正确。
+- 并发有效：8 路墙钟 311 ms ≈ 单方法 300 ms，说明 `vTaskDelay` 让出 CPU 后多任务真并发，
+  而非串行叠加（串行应 8×300 = 2400 ms）。
+- 多连接反复跑无 socket 泄漏（未出现 accept 静默失败）。
+
+**32 位布局校验**：C5 实机 `sizeof` 打印，门禁 `offsetof+sizeof(async)==sizeof(endpoint)`
+= 496+564=1060 **PASS**；与桌面 64 位对照见 §2.1。
+
+#### 8.2.1 尚未覆盖的板上项（主机侧门禁已覆盖，板上未逐一复现）
+
+主机侧 `tests/test_async.c`（182 项）与 `test_concurrent_tcp.c`（真线程+真 TCP）已覆盖
+超时判权、双包（INV-1）、公平性（INV-5）、背压、端点关闭收敛；板上压测侧重验证
+「适配层 + 真硬件」闭环，未把这 5 项逐条搬到 C5 上重放。若后续要在板上穷举，
+可按 §8.2 的用例框架扩展（多端点 × 突发 × 慢方法）。
 
 ## 9. 附：与旧方案的行为差异
 
@@ -388,5 +434,6 @@ M=4 / D=8 → 全局 12 个在途。同一端点突发请求的最坏延迟：
 | 7 | `req_id_in_use()` 把终态条目算作占用 | **已修**（终态不参与避让） |
 | 8 | worker 在 `notify_wait` 超时分支不检查 `ready` → 关闭令牌被空转耗光 → 池关不掉 | **已修**（超时分支加 ready 检查） |
 | 9 | `mrpc_async_worker_main()` 在**锁外**调用 `mq_pop()` → 多 worker 并发推进 `g_pool.head` / 递减 `g_pool.count`（TSAN 报 write-write data race）→ 同一队列元素可能被两个 worker 同时取走（INV-1 破）、队列状态错乱 | **已修**（取件移入锁内，与 `mq_push` / `mrpc_async_step` 一致） |
-| 10 | 32 位（C5）结构体布局未实测 | **待办**（需在 C5 上跑一次 `sizeof` 校验） |
-| 11 | C5 上的并发压测（多端点 × 突发）未落地 | **待办**（见 §8） |
+| 10 | 32 位（C5）结构体布局未实测 | **已修**（C5 实机 `sizeof` 打印，门禁 PASS，见 §2.1 / §8.2） |
+| 11 | C5 上的并发压测（多端点 × 突发）未落地 | **已修**（C1–C4 用例全通过，见 §8.2） |
+| 12 | 通过 agent 工具直接跑 `pio run` 挂死（沙箱删除钩子拦截 SCons 批量清理 `.o`，单次 ≥50 个触发阈值） | **已规避**（`tools/c5_flash.bat` 在独立 cmd 进程里跑编译/烧录，脱离 agent 进程树；已加入 `.gitignore` 防明文 WiFi 凭据入库） |

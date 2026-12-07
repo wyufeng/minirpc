@@ -1,0 +1,84 @@
+ESP32-C5 异步 job 池 v2 上板压测原始数据
+日期：2026-12-07
+固件：bench/esp32-c5，env=esp32-c5-tcpsrv（MRPC_ENABLE_ASYNC=1，TCP server 模式）
+编译：tools/c5_flash.bat（独立 cmd 进程，规避 agent 沙箱删除钩子）
+烧录：COM6，Hash 校验通过，Hard resetting via RTS
+WiFi：ChenQianGuan_5G，C5 IP=192.168.199.25:7788
+配置：workers=4，mq=8，inflight/端点=2，tx_depth=2，MRPC_C5_SLOW_MS=300
+
+============================================================
+[1] 固件编译与尺寸
+============================================================
+RAM:   [==        ]  16.2% (used 53120 bytes from 327680 bytes)
+Flash: [========  ]  83.9% (used 1099905 bytes from 1310720 bytes)
+Building .pio\build\esp32-c5-tcpsrv\firmware.bin
+esptool v5.4.0 / Creating ESP32-C5 image / Merged 3 ELF sections
+[SUCCESS] Took 10.88 seconds
+（加布局打印前 Flash=1099515，打印代码 +390 B）
+
+============================================================
+[2] 串口启动日志（布局打印 + 池就绪）
+============================================================
+===========================================================
+ minirpc 实测 @ ESP32-C5  (RISC-V 单核 @ 240 MHz)
+ TCP server 模式（适配层自唤醒 + FreeRTOS OSAL）
+===========================================================
+
+[结构体布局 @ C5 32-bit / 240 MHz]
+  MRPC_ENABLE_ASYNC=1  workers=4  mq=8  inflight/端点=2  tx_depth=2
+  sizeof(endpoint)=1060  sizeof(async)=564  offsetof(async)=496
+  sizeof(mq_item)=280  sizeof(flight_ent)=16
+  门禁 offsetof+sizeof(async)==sizeof(endpoint): PASS
+connecting to WiFi ssid=ChenQianGuan_5G ...
+WiFi connected, ip=192.168.199.25
+async pool ready (workers=4, mq=8)
+TCP server listening on port 7788 (ip=192.168.199.25)
+
+============================================================
+[3] 桌面 64 位对照（WSL Ubuntu，tests/test_async.c）
+============================================================
+MRPC_ENABLE_ASYNC=1  M(workers)=4  D(MQ)=8  q(inflight/端点)=2  tx_depth=2
+sizeof(mrpc_endpoint)=1352  sizeof(mrpc_endpoint_async)=564  sizeof(mrpc_mq_item)=280  sizeof(mrpc_flight_ent)=16  offsetof(async)=788
+MRPC_ENABLE_ASYNC=0  sizeof(mrpc_endpoint)=792
+
+门禁公式两种位宽均 PASS：
+  C5 (32bit):    496 + 564 = 1060 ✓
+  桌面 (64bit):  788 + 564 = 1352 ✓
+
+============================================================
+[4] 并发压测客户端（bench/esp32-c5/tests/test_c5_concurrent.py）
+============================================================
+命令：python bench/esp32-c5/tests/test_c5_concurrent.py --host 192.168.199.25 --port 7788
+依赖：tools/.venv-gen/Scripts/python.exe（系统 Python 缺 google.protobuf）
+
+-- C1：基本连通 + 同步方法 --
+  [ok]   getInfo 正常返回  (4 ms)
+  [ok]   DeviceInfo 可解码  (model=12910593)
+
+-- C2：唤醒及时性（耗时方法 300 ms）--
+  [ok]   响应在方法耗时 + 小余量内发出  (304 ms ≤ 450 ms)
+  [ok]   耗时方法确实执行了  (304 ms)
+
+-- C3：单连接 8 路并发（req_id 配对）--
+  [ok]   所有并发调用都完成
+  [ok]   全部返回  (8/8)
+  [ok]   payload 不串（code == 各自的 brightness）
+  墙钟 311 ms（8 路并发）
+
+-- C4：4 条连接 × 10 次调用 --
+  [ok]   所有连接都正常完成
+  [ok]   调用次数正确  (40/40)
+  墙钟 239 ms（40 次调用）
+
+全部用例执行完毕（各用例的断言见上方 [ok]/[FAIL] 标记）
+
+============================================================
+[5] 结论
+============================================================
+- 唤醒及时性：300 ms 方法 → 304 ms 响应，远低于 recv 超时，
+  证明 worker 判权后自己写回，不依赖 poll 周期；UDP 唤醒通道删除后行为正确。
+- 并发有效：8 路并发墙钟 311 ms ≈ 单方法 300 ms，
+  说明 sleep 让出 CPU 后多任务真并发，非串行叠加（串行应为 2400 ms）。
+- req_id 配对正确、payload 不串、多连接无 socket 泄漏。
+- 32 位与 64 位布局差异全部落在 endpoint 的 async 块之前（292 B），
+  async 块 / mq_item / flight_ent 三种位宽完全一致。

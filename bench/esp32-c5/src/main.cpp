@@ -43,6 +43,7 @@
 #include <freertos/task.h>
 
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,6 +119,42 @@ void c5_log(const char *fmt, ...)
         n = (int)sizeof(line) - 1;
     }
     out_write(line, (size_t)n);
+}
+
+/* ============================================================== 结构体布局 */
+/*
+ * 32 位目标上的结构体布局实测。
+ *
+ * 桌面（64 位）上 tests/test_async.c 会打印同一组量，但指针宽度不同，
+ * sizeof/offsetof 结果不能直接套到 C5 上。这里在真机打印，用来核对
+ * tools/compile.sh 的尺寸门禁公式在 32 位下是否成立：
+ *   宏开：offsetof(async) + sizeof(async) == sizeof(endpoint)
+ *
+ * 只有 MRPC_ENABLE_ASYNC=1 时异步块才存在，所以整段用宏保护，
+ * 保证基准 env（宏关）也能编译。
+ */
+static void print_layout(void)
+{
+    bench_print("\n[结构体布局 @ C5 32-bit / %u MHz]\n", (unsigned)ESP.getCpuFreqMHz());
+    bench_print("  MRPC_ENABLE_ASYNC=%d  workers=%u  mq=%u  inflight/端点=%u  tx_depth=%u\n",
+                (int)MRPC_ENABLE_ASYNC, (unsigned)MRPC_ASYNC_WORKERS,
+                (unsigned)MRPC_ASYNC_MQ_DEPTH, (unsigned)MRPC_ASYNC_MAX_INFLIGHT,
+                (unsigned)MRPC_ASYNC_TX_DEPTH);
+#if MRPC_ENABLE_ASYNC
+    bench_print("  sizeof(endpoint)=%u  sizeof(async)=%u  offsetof(async)=%u\n",
+                (unsigned)sizeof(mrpc_endpoint), (unsigned)sizeof(mrpc_endpoint_async),
+                (unsigned)offsetof(mrpc_endpoint, async));
+    bench_print("  sizeof(mq_item)=%u  sizeof(flight_ent)=%u\n",
+                (unsigned)sizeof(mrpc_mq_item), (unsigned)sizeof(mrpc_flight_ent));
+    bench_print("  门禁 offsetof+sizeof(async)==sizeof(endpoint): %s\n",
+                (offsetof(mrpc_endpoint, async) + sizeof(mrpc_endpoint_async) ==
+                 sizeof(mrpc_endpoint))
+                    ? "PASS"
+                    : "FAIL");
+#else
+    bench_print("  sizeof(endpoint)=%u  (异步关闭，无 async 块)\n",
+                (unsigned)sizeof(mrpc_endpoint));
+#endif
 }
 
 /* ============================================================== 平台注入 */
@@ -929,6 +966,7 @@ void setup()
     bench_print(" 双 FreeRTOS 任务 + 共享内存槽位链路，模拟核间通信\n");
 #endif
     bench_print("===========================================================\n");
+    print_layout();
 
 #if MRPC_C5_MODE_TCP_SERVER
     /*
