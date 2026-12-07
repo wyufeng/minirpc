@@ -6,6 +6,44 @@
 
 #include <string.h>
 
+/* 解析缓冲容量必须与单帧上限一致：溢出裁剪与「帧超长」判定都依赖它 */
+MRPC_STATIC_ASSERT(MRPC_MAX_FRAME_SIZE >= (MRPC_FRAME_HEADER_SIZE + 1u),
+                   "MRPC_MAX_FRAME_SIZE 至少要能容纳一个帧头");
+
+/*
+ * 帧头字段偏移必须首尾相接，正好铺满 12 字节帧头。
+ *
+ * 这些断言不是同义反复：帧头布局在 minirpc_frame.h 里是**六个独立的偏移常量**，
+ * 而 MRPC_FRAME_HEADER_SIZE 是另一个独立常量。任何人加字段时只改偏移忘了改
+ * 帧头大小（或反之），这里就会在编译期失败，而不是等到线上解析出乱帧。
+ */
+MRPC_STATIC_ASSERT((MRPC_OFF_MAGIC + 2u) == MRPC_OFF_VERSION, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_VERSION + 1u) == MRPC_OFF_TYPE, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_TYPE + 1u) == MRPC_OFF_METHOD_ID, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_METHOD_ID + 2u) == MRPC_OFF_REQ_ID, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_REQ_ID + 2u) == MRPC_OFF_LENGTH, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_LENGTH + 2u) == MRPC_OFF_HDR_CRC, "帧头字段偏移必须首尾相接");
+MRPC_STATIC_ASSERT((MRPC_OFF_HDR_CRC + 2u) == MRPC_FRAME_HEADER_SIZE, "帧头字段必须正好铺满帧头");
+
+/*
+ * payload 长度字段是 uint16：单帧 payload 上限必须装得进 16 位。
+ *
+ * 这条不是废话：长度字段写的是 uint16，MRPC_MAX_FRAME_SIZE 却是可以随意覆盖的
+ * 编译期旋钮。调到 70000 时 length 字段会静默回绕，接收端按回绕后的长度解析，
+ * 结果是彻底错位的帧——而且不会有任何编译错误。
+ */
+MRPC_STATIC_ASSERT((MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE) <= 0xFFFFu,
+                   "payload 长度必须装得进帧头的 uint16 长度字段");
+
+/*
+ * 编码标志（type 字节 bit7）与帧类型掩码（低 7 位）必须互不重叠。
+ *
+ * 两者共用 type 字节：一旦重叠，要么 LAYOUT 帧的类型被解析成别的类型，
+ * 要么类型标志被吃掉。编译期钉死。
+ */
+MRPC_STATIC_ASSERT((MRPC_FRAME_FLAG_LAYOUT & MRPC_FRAME_TYPE_MASK) == 0u,
+                   "编码标志与帧类型掩码不得重叠");
+
 uint16_t mrpc_crc16(const uint8_t *data, size_t length)
 {
     uint32_t crc = MRPC_CRC16_INIT;
@@ -49,7 +87,7 @@ void mrpc_frame_parser_init(mrpc_frame_parser *p)
     if (p != NULL)
     {
         p->len = 0;
-        p->pos = 0;
+        p->delivered_len = 0;
     }
 }
 
@@ -72,50 +110,111 @@ static int header_valid(const uint8_t *buf, size_t pos)
     }
 }
 
+/*
+ * 把新字节追加进解析缓冲，必要时腾空间。
+ *
+ * 前提：调用方（mrpc_frame_feed）已经丢弃了「已交付区」，
+ * 因此 buf[0 .. p->len) 就是**全部未处理字节**，与 Python 侧
+ * FrameParser._buf 的内容逐字节相同。
+ *
+ * 溢出策略（与 Python 侧 FrameParser.feed 完全一致）：
+ *   - 缓冲容量 = sizeof(buf)。追加后若超容，**丢弃最旧的字节**，保留最新尾部。
+ *   - 单次喂入本身就超过容量时，整段放不下，只保留该次数据的尾部。
+ *
+ * 关键不变式：任何分支都不得让 p->len 超过 sizeof(buf)，
+ * 也不得让 memmove 的长度出现 size_t 下溢。
+ */
+static void parser_append(mrpc_frame_parser *p, const uint8_t *data, size_t len)
+{
+    const size_t cap = sizeof(p->buf);
+    size_t drop;
+
+    if (len > cap)
+    {
+        /*
+         * 单次喂入超过整个缓冲：整段放不下，只保留尾部。
+         * 与 Python 侧等价：Python 是「扩展后裁掉最旧字节、保留最新 max 字节」，
+         * 当新数据本身就超过 max 时，结果就是新数据的尾部。
+         */
+        memcpy(p->buf, data + (len - cap), cap);
+        p->len = cap;
+        return;
+    }
+
+    if (p->len + len > cap)
+    {
+        /* 需要丢弃的字节数：保留最新的 cap 个字节 */
+        drop = p->len + len - cap;
+
+        /*
+         * 不变式：drop <= p->len。
+         * 因为 len <= cap，故 drop = p->len + len - cap <= p->len。
+         * 这里仍然显式钳位一次：万一路径被改坏，也绝不允许 size_t 下溢
+         * 变成一个巨大的 memmove 长度（这正是 S-2 的根因）。
+         */
+        if (drop > p->len)
+        {
+            drop = p->len;
+        }
+
+        memmove(p->buf, p->buf + drop, p->len - drop);
+        p->len -= drop;
+    }
+
+    memcpy(p->buf + p->len, data, len);
+    p->len += len;
+}
+
 mrpc_parse_result mrpc_frame_feed(mrpc_frame_parser *p, const uint8_t *data, size_t len)
 {
     if (p == NULL)
     {
         return MRPC_PARSE_BAD;
     }
-
-    /* 追加新字节 */
-    if (len > 0)
+    if (len > 0 && data == NULL)
     {
-        if (data == NULL)
-        {
-            return MRPC_PARSE_BAD;
-        }
-        if (p->len + len > sizeof(p->buf))
-        {
-            /*
-             * 缓冲溢出：先把已消费的部分（buf[0 .. pos)）丢掉，
-             * 给新数据腾地方；仍然不够才截断最旧的数据。
-             */
-            if (p->pos > 0)
-            {
-                memmove(p->buf, p->buf + p->pos, p->len - p->pos);
-                p->len -= p->pos;
-                p->pos = 0;
-            }
-            if (p->len + len > sizeof(p->buf))
-            {
-                size_t drop = p->len + len - sizeof(p->buf);
-                memmove(p->buf, p->buf + drop, p->len - drop);
-                p->len -= drop;
-            }
-        }
-        memcpy(p->buf + p->len, data, len);
-        p->len += len;
+        return MRPC_PARSE_BAD;
     }
 
-    /* 从未处理的位置开始扫帧头 */
+    /*
+     * 步骤 1：丢弃上一次已交付的帧。
+     *
+     * 契约：调用方必须在**下一次 feed 调用之前**把已交付的帧取走
+     * （buf[0 .. delivered_len) 就是那一帧）。因此在下一次 feed 入口处，
+     * 把这段已交付区丢掉、未处理区整体前移，让未处理区独占整个缓冲。
+     *
+     * 这样一来，「未处理区」的内容与容量语义就和 Python 侧的
+     * FrameParser._buf 完全一致（Python 在吐出帧时就把帧从缓冲里删掉了），
+     * 两端的溢出裁剪、粘包、半包行为才能逐字节对齐。
+     */
+    if (p->delivered_len > 0)
+    {
+        memmove(p->buf, p->buf + p->delivered_len, p->len - p->delivered_len);
+        p->len -= p->delivered_len;
+        p->delivered_len = 0;
+    }
+
+    /* 步骤 2：追加新字节（溢出裁剪策略见 parser_append） */
+    if (len > 0)
+    {
+        parser_append(p, data, len);
+    }
+
+    /*
+     * 步骤 3：扫描帧头。
+     *
+     * 下面的分支与 Python 侧 FrameParser.feed 逐条对应：
+     *   - 找不到合法帧头 → 保留尾部至多 11 字节（可能是一半帧头）
+     *   - 帧头合法但长度字段说帧超长 → 丢掉帧头及其之前的字节，重新扫描
+     *   - 帧头合法但数据没收全（半包）→ 丢掉帧头之前的垃圾字节，保留半包
+     *   - 数据收全 → 把整帧移到缓冲区头部交付，其余字节留待下次
+     */
     for (;;)
     {
-        size_t pos = p->pos;
+        size_t pos = 0;
         int found = 0;
 
-        /* 在未处理的区间里找合法帧头 */
+        /* 在未处理区里逐字节找合法帧头（magic + version + hdr_crc 三重校验） */
         while (pos + MRPC_FRAME_HEADER_SIZE <= p->len)
         {
             if (header_valid(p->buf, pos))
@@ -132,15 +231,13 @@ mrpc_parse_result mrpc_frame_feed(mrpc_frame_parser *p, const uint8_t *data, siz
              * 没有合法帧头：保留尾部可能是一半帧头的字节，其余丢弃。
              * 这样丢字节后能靠 magic+CRC 重新同步。
              */
-            size_t avail = p->len - p->pos;
-            size_t keep = (avail >= (MRPC_FRAME_HEADER_SIZE - 1u)) ? (MRPC_FRAME_HEADER_SIZE - 1u)
-                                                                    : avail;
+            size_t keep = (p->len >= (MRPC_FRAME_HEADER_SIZE - 1u)) ? (MRPC_FRAME_HEADER_SIZE - 1u)
+                                                                     : p->len;
             if (keep > 0)
             {
                 memmove(p->buf, p->buf + p->len - keep, keep);
             }
             p->len = keep;
-            p->pos = 0;
             return MRPC_PARSE_NEED_MORE;
         }
 
@@ -152,49 +249,43 @@ mrpc_parse_result mrpc_frame_feed(mrpc_frame_parser *p, const uint8_t *data, siz
             {
                 /*
                  * 长度字段说帧超长：帧头 CRC 通过说明这确实是合法帧头，
-                 * 但 payload_len 不可信（或是恶意数据）。丢弃这个帧头，
-                 * 继续往后找。
+                 * 但 payload_len 不可信（或是恶意数据）。
+                 *
+                 * 丢掉帧头**以及它之前的全部字节**，然后从新的缓冲区头部
+                 * 重新扫描（与 Python 侧 `del self._buf[:pos + 1]` 一致）。
                  */
-                p->pos = pos + 1;
+                memmove(p->buf, p->buf + pos + 1, p->len - (pos + 1));
+                p->len -= (pos + 1);
                 continue;
             }
 
             if (pos + total > p->len)
             {
-                /* 半包：帧头合法但数据没收全。保留从 pos 起的全部字节。 */
-                if (pos > p->pos)
+                /*
+                 * 半包：帧头合法但数据没收全。
+                 * 丢掉帧头之前的垃圾字节，保留从帧头开始的半包。
+                 */
+                if (pos > 0)
                 {
-                    memmove(p->buf + p->pos, p->buf + pos, p->len - pos);
-                    p->len -= (pos - p->pos);
+                    memmove(p->buf, p->buf + pos, p->len - pos);
+                    p->len -= pos;
                 }
-                p->pos = 0;
                 return MRPC_PARSE_NEED_MORE;
             }
 
-            /* 完整帧：把它移到缓冲区头部 */
-            if (pos > 0)
+            /* 完整帧：把它移到缓冲区头部交付 */
             {
+                size_t rest = p->len - (pos + total);
+
                 memmove(p->buf, p->buf + pos, total);
+                if (rest > 0)
+                {
+                    memmove(p->buf + total, p->buf + pos + total, rest);
+                }
+                p->len = total + rest;
+                p->delivered_len = total;
+                return MRPC_PARSE_OK;
             }
-
-            /*
-             * 帧之后的剩余字节（下一帧的前缀）紧跟在当前帧后面保留，
-             * pos 指向它们——下一次调用从这里继续扫，不会重复返回当前帧。
-             */
-            size_t rest = p->len - (pos + total);
-            if (rest > 0)
-            {
-                memmove(p->buf + total, p->buf + pos + total, rest);
-            }
-            p->len = total + rest;
-            p->pos = total;
-
-            /*
-             * payload CRC 校验。设计上前 10 字节已有 hdr_crc 保护，
-             * payload 本身不再重复校验——若需要可由上层做。
-             * 这里保持帧层轻量，损坏检测交给上层或链路层。
-             */
-            return MRPC_PARSE_OK;
         }
     }
 }
@@ -214,6 +305,16 @@ size_t mrpc_frame_build_ex(uint8_t *out, size_t out_cap, uint16_t method_id, uin
         return 0;
     }
 
+    /*
+     * payload 为 NULL 却声明了长度：载荷区无处可写。
+     * 若继续组帧，调用方会把**未初始化的栈内存**当作载荷发上线，
+     * 因此这里直接拒绝（返回 0）。
+     */
+    if (payload == NULL && payload_len > 0)
+    {
+        return 0;
+    }
+
     out[MRPC_OFF_MAGIC] = MRPC_MAGIC0;
     out[MRPC_OFF_MAGIC + 1] = MRPC_MAGIC1;
     out[MRPC_OFF_VERSION] = MRPC_VERSION;
@@ -225,8 +326,9 @@ size_t mrpc_frame_build_ex(uint8_t *out, size_t out_cap, uint16_t method_id, uin
     wr_u16(out + MRPC_OFF_LENGTH, payload_len);
     wr_u16(out + MRPC_OFF_HDR_CRC, mrpc_crc16(out, MRPC_OFF_HDR_CRC));
 
-    if (payload_len > 0 && payload != NULL)
+    if (payload_len > 0)
     {
+        /* payload 非空（上面已排除 NULL + 非零长度） */
         memcpy(out + MRPC_FRAME_HEADER_SIZE, payload, payload_len);
     }
     return (size_t)MRPC_FRAME_HEADER_SIZE + payload_len;

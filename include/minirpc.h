@@ -39,6 +39,37 @@ extern "C" {
 #define MRPC_MAX_PENDING 16u
 #endif
 
+/*
+ * 方法结构体的最大字节数（请求/响应消息结构体）。
+ *
+ * 这是「方法表允许的上限」：方法表里声明的 args_size / ret_size /
+ * layout_args_size / layout_ret_size 一旦超过本值，运行时会直接拒绝该方法
+ * （MRPC_ERR_NO_SPACE），绝不会把栈写穿。
+ *
+ * 需要更大的结构体时，在编译期覆盖：-DMRPC_MAX_STRUCT_SIZE=1024
+ * （注意：暂存区在栈上，太大时要评估任务的栈预算）。
+ */
+#ifndef MRPC_MAX_STRUCT_SIZE
+#define MRPC_MAX_STRUCT_SIZE 256u
+#endif
+
+/*
+ * 解码暂存区的实际容量（字节）。
+ *
+ * 这是「暂存区真实有多大」，与 MRPC_MAX_STRUCT_SIZE 是**两个独立的旋钮**：
+ *   - MRPC_SCRATCH_BYTES   决定暂存区实际分配多少字节
+ *   - MRPC_MAX_STRUCT_SIZE 决定允许多大的消息结构体
+ *
+ * 编译期有一条断言把两者绑在一起：MRPC_SCRATCH_BYTES >= MRPC_MAX_STRUCT_SIZE。
+ * 只调大 MRPC_MAX_STRUCT_SIZE 而忘了调大 MRPC_SCRATCH_BYTES，编译直接失败——
+ * 这正是 S-3 的根因（暂存区按帧长分配 244 字节，却要装 512 字节的结构体）。
+ *
+ * 需要更大时在编译期覆盖：-DMRPC_SCRATCH_BYTES=1024
+ */
+#ifndef MRPC_SCRATCH_BYTES
+#define MRPC_SCRATCH_BYTES 256u
+#endif
+
 /* ------------------------------------------------------------ 传输层接口 */
 
 /* 链路抽象与传输层接口见 minirpc_link.h（帧视图 / 编码协商 / 握手） */
@@ -55,6 +86,17 @@ typedef struct {
 
 /* 路由回调：决定某个方法应该转发到哪里 */
 typedef int (*mrpc_route_fn)(uint16_t method_id, mrpc_forward_route *out_route);
+
+/*
+ * 响应投递回调。
+ *
+ * 收到属于本端点的 RESPONSE / ERROR 帧时调用，payload 是该响应的载荷。
+ *
+ * ctx 是发起请求时用 mrpc_endpoint_track() 登记的上下文；
+ * payload 指向链路内部缓冲，**仅在回调期间有效**，需要保留请自行拷贝。
+ */
+typedef void (*mrpc_response_handler)(mrpc_endpoint *ep, void *ctx, uint16_t method_id, uint16_t req_id,
+                                      mrpc_msg_type type, const uint8_t *payload, uint16_t payload_len);
 
 struct mrpc_endpoint {
     const char *name;
@@ -74,6 +116,14 @@ struct mrpc_endpoint {
 
     /* 路由回调：为 NULL 表示本端点不做转发 */
     mrpc_route_fn route;
+
+    /*
+     * 响应投递回调：为 NULL 表示不投递（框架只做 req_id 配对，载荷由调用方自己取）。
+     *
+     * 这是「响应内容投递路径」：框架收到响应后不再把载荷丢掉，
+     * 而是按 req_id 找回原请求的 ctx 并回调出去。
+     */
+    mrpc_response_handler on_response;
 };
 
 /*
@@ -102,6 +152,15 @@ void mrpc_endpoint_untrack(mrpc_endpoint *ep, uint16_t req_id);
 /* 查找待处理请求的上下文 */
 void *mrpc_endpoint_find(mrpc_endpoint *ep, uint16_t req_id);
 
+/*
+ * 该 req_id 是否在途（已登记）。
+ *
+ * mrpc_endpoint_find 返回的是上下文指针，而上下文允许为 NULL，
+ * 因此「find == NULL」无法区分「没登记」与「登记了但上下文为空」。
+ * 需要区分时用本函数。
+ */
+int mrpc_endpoint_is_tracked(const mrpc_endpoint *ep, uint16_t req_id);
+
 /* ------------------------------------------------------------ 转发映射表 */
 
 /*
@@ -116,6 +175,19 @@ typedef struct {
     uint16_t target_req_id; /* 目标端点侧 */
     uint16_t method_id;
     uint32_t deadline_ms; /* 超时时刻 */
+
+    /*
+     * 宿主端点：收到**原始请求**的那一端（上位机侧）。
+     *
+     * 响应必须原路返回：目标端点回来的响应带的是 target_req_id，
+     * 框架在转发表里还原成 client_req_id 后，要从宿主端点的链路发出去。
+     * 没有这一项，响应就会从「收到响应的那一端」发回去 —— 也就是原路返回给从核，
+     * 上位机永远收不到（见 S-6）。
+     *
+     * 为 NULL 表示没有宿主信息（老接口 mrpc_forward_add 登记的条目）：
+     * 此时退回「用收到响应的那一端发出」，保持旧行为。
+     */
+    mrpc_endpoint *host;
 } mrpc_forward_entry;
 
 typedef struct {
@@ -129,8 +201,20 @@ void mrpc_forward_init(mrpc_forward_table *t);
 int mrpc_forward_add(mrpc_forward_table *t, uint16_t client_req_id, uint16_t target_req_id,
                      uint16_t method_id, uint32_t now_ms, uint32_t timeout_ms);
 
+/*
+ * 登记一条映射，并记录宿主端点（响应原路返回的出口）。
+ *
+ * host 传收到原始请求的那一端；为 NULL 等价于 mrpc_forward_add()。
+ */
+int mrpc_forward_add_host(mrpc_forward_table *t, uint16_t client_req_id, uint16_t target_req_id,
+                          uint16_t method_id, uint32_t now_ms, uint32_t timeout_ms,
+                          mrpc_endpoint *host);
+
 /* 由目标端点的 req_id 反查主控端点的 req_id；找不到返回 0 */
 uint16_t mrpc_forward_lookup(mrpc_forward_table *t, uint16_t target_req_id);
+
+/* 由目标端点的 req_id 反查宿主端点；找不到返回 NULL */
+mrpc_endpoint *mrpc_forward_host(mrpc_forward_table *t, uint16_t target_req_id);
 
 /* 由主控端点的 req_id 取目标端点的 req_id；找不到返回 0 */
 uint16_t mrpc_forward_target(mrpc_forward_table *t, uint16_t client_req_id);
@@ -182,11 +266,21 @@ extern const uint16_t mrpc_method_count;
 const mrpc_method_entry *mrpc_method_find(uint16_t method_id);
 
 /*
+ * 方法表自检：确认所有方法声明的结构体尺寸都不超过解码暂存区容量
+ * （MRPC_MAX_STRUCT_SIZE）。
+ *
+ * 返回 MRPC_OK 表示合规；返回 MRPC_ERR_NO_SPACE 表示有方法的结构体过大，
+ * 该方法在运行时会一直被拒绝。启动时调用一次可以早发现配置错误。
+ */
+int mrpc_method_table_check(void);
+
+/*
  * 处理一帧收到的请求/响应。
  *
  * - HANDSHAKE：更新协商状态（能力位 / 布局哈希），必要时回应
  * - REQUEST：本地方法直接执行并回响应；remote 方法或路由命中则转发
- * - RESPONSE / ERROR：按 req_id 找回原请求
+ * - RESPONSE / ERROR：先查转发映射（命中则还原 req_id 并从宿主端点的链路原路返回），
+ *   否则按 req_id 找回原请求并把载荷投递给端点的 on_response 回调
  *
  * frame 指向一整帧（帧头 + payload），视图内有效。
  * 返回 MRPC_OK 表示已处理。

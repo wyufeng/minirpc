@@ -31,6 +31,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "minirpc_assert.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -91,7 +93,7 @@ uint16_t mrpc_crc16(const uint8_t *data, size_t length);
 /*
  * 帧解析器状态机。
  *
- * 用法：反复调用 mrpc_frame_parse()，喂入从链路收到的字节。
+ * 用法：反复调用 mrpc_frame_feed()，喂入从链路收到的字节。
  * 解析器内部维护缓冲区，调用方只需把新字节追加进去。
  *
  * 粘包：一帧内多出后续字节会被留在缓冲区，下次调用继续取出。
@@ -99,15 +101,26 @@ uint16_t mrpc_crc16(const uint8_t *data, size_t length);
  * 丢字节：内部扫帧头重同步，见 mrpc_frame_feed() 的说明。
  *
  * 缓冲布局：
- *   buf[0 .. len) 是全部待处理字节。
- *   每次成功取出一帧后，该帧被移到 buf 头部（调用方读 buf 即可），
- *   后续未处理的字节紧随其后；pos 指向它们的起点。
- *   因此调用方解析当前帧用 buf（帧头在 buf[0]），不要用 buf + pos。
+ *   buf[0 .. len)            是缓冲区中的全部字节。
+ *   buf[0 .. delivered_len)  是**已交付给上层**的帧（当前帧在 buf[0] 处）。
+ *   buf[delivered_len .. len) 是尚未处理的字节。
+ *
+ * 生命周期契约（重要）：
+ *   调用方必须在**下一次 mrpc_frame_feed() 调用之前**把已交付的帧取走
+ *   （帧长为 delivered_len，内容在 buf[0 .. delivered_len)）。
+ *   下一次 feed 入口处解析器会丢弃这段已交付区，把未处理区整体前移，
+ *   让未处理区独占整个缓冲。
+ *
+ *   这样「未处理区」的内容与容量语义就和 Python 侧 FrameParser._buf
+ *   完全一致（Python 在吐出帧时就把帧从缓冲里删掉了），
+ *   两端的粘包/半包/溢出行为才能逐字节对齐（见 tests/test_frame_diff.py）。
+ *
+ *   因此：**已交付的帧在下一次 feed 之后不再有效**，需要保留就得自行拷贝。
  */
 typedef struct {
     uint8_t buf[MRPC_MAX_FRAME_SIZE];
-    size_t len; /* 缓冲区中有效字节数 */
-    size_t pos; /* 下一帧的起始偏移（buf 内） */
+    size_t len;           /* 缓冲区中有效字节数 */
+    size_t delivered_len; /* 已交付帧占用长度：buf[0 .. delivered_len) */
 } mrpc_frame_parser;
 
 /* 初始化解析器 */
@@ -117,15 +130,22 @@ void mrpc_frame_parser_init(mrpc_frame_parser *p);
  * 向解析器喂入一段字节，然后尝试取帧。
  *
  * 返回值：
- *   MRPC_PARSE_OK         → out 指向一帧，*out_len 为帧总长度（12 + payload）
+ *   MRPC_PARSE_OK         → buf[0 .. delivered_len) 是一帧，帧长为 delivered_len
  *   MRPC_PARSE_NEED_MORE  → 数据还不够
- *   MRPC_PARSE_BAD        → 缓冲已无法重同步，内部已清空，调用方应重置链路
+ *   MRPC_PARSE_BAD        → 参数非法（p 或 data 为 NULL），调用方应重置链路
  *   MRPC_PARSE_CORRUPT    → 跳过了一帧损坏数据，调用方可继续调用取下一帧
+ *
+ * 溢出策略（与 Python 侧 FrameParser.feed 完全一致）：
+ *   缓冲容量为 MRPC_MAX_FRAME_SIZE。追加后若超出容量，则**丢弃最旧的字节**，
+ *   保留最新的尾部；单次喂入本身就超过容量时，只保留该次数据的尾部。
+ *
+ * 生命周期：返回 MRPC_PARSE_OK 后，帧在 buf[0 .. delivered_len) 处，
+ * 调用方必须在下一次调用前取走（下一次调用会丢弃这段已交付区）。
  *
  * 重同步算法：
  *   逐字节滑动寻找 magic，且 magic..length 的 CRC16 必须匹配。
- *   都不匹配则向后滑一字节继续找。找到一个合法帧头但 payload CRC 不符时，
- *   丢弃整个帧（视为损坏帧），继续从下一个位置找。
+ *   都不匹配则向后滑一字节继续找。找到一个合法帧头但长度字段声明的帧
+ *   超长时，丢弃这个帧头以及它之前的全部字节，继续从缓冲区头部找。
  *   buffer 尾部保留 MRPC_FRAME_HEADER_SIZE-1 字节（可能是一半帧头），
  *   其余丢弃。
  */
@@ -143,6 +163,10 @@ size_t mrpc_frame_build(uint8_t *out, size_t out_cap, uint16_t method_id, uint16
 /*
  * 组帧（带编码标志）：flags 里的 MRPC_FRAME_FLAG_LAYOUT 写入 type 字节 bit7。
  * 用于区分 WIRE 线格式与 LAYOUT 内存镜像两种 payload。
+ *
+ * payload == NULL 且 payload_len > 0 时返回 0（拒绝组帧）：
+ * 否则载荷区不会被写入，却会返回帧长，调用方会把**未初始化的栈内存**
+ * 当作有效载荷发上线。
  */
 size_t mrpc_frame_build_ex(uint8_t *out, size_t out_cap, uint16_t method_id, uint16_t req_id,
                            mrpc_msg_type type, uint8_t flags, const uint8_t *payload,

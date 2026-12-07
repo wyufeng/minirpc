@@ -16,8 +16,12 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Dict, Optional
 
-from .frame import FrameParser, MsgType, ParseResult, build_frame
+from .frame import FrameParser, MsgType, ParseResult, build_frame, frame_payload, parse_header
 from .codec import ServiceCodec
+
+# 归档区上限：已到达但暂时没有对应等待者的响应帧最多留这么多个。
+# 超出后丢弃最旧的（字典按插入有序），避免长时间运行后无限增长。
+_MAX_STASH = 64
 
 
 class RpcTimeout(Exception):
@@ -80,6 +84,10 @@ class RpcClient:
             base.update(method_ids)
         self._method_ids = base
         self._pending: Dict[int, float] = {}  # req_id -> 发出时刻
+        # 已到达但当前没有等待者的响应帧，按 req_id 归档（M-1/M-3）。
+        # 早期版本把不匹配的帧直接丢弃，滞留帧因此挤占响应位：
+        # 要么本次请求超时，要么把上一次请求的响应当成本次结果。
+        self._stash: Dict[int, bytes] = {}
 
     # ------------------------------------------------------------ 内部
 
@@ -146,29 +154,79 @@ class RpcClient:
 
         raise last_exc if last_exc else RpcTimeout("请求超时")
 
+    def _handle_frame(self, frame: bytes, req_id: int) -> Optional[bytes]:
+        """处理一帧响应。
+
+        req_id 匹配 → 返回载荷；错误帧则抛 RpcError。
+        req_id 不匹配 → **归档**（不丢弃），返回 None 表示「本次还没等到」。
+
+        归档而不是丢弃，是 M-1 的关键：滞留帧既不能挤占本次请求的响应位，
+        也不能凭空消失 —— 它可能是上一次超时请求的迟到响应，
+        也可能是重试时同 req_id 的响应。
+        """
+        parsed = parse_header(frame)
+        if parsed is None:
+            return None
+        msg_type, _method_id, rid, _payload_len, _flags = parsed
+        if rid != req_id:
+            self._stash[rid] = frame
+            while len(self._stash) > _MAX_STASH:
+                # 字典按插入有序：丢最旧的一个
+                oldest = next(iter(self._stash))
+                del self._stash[oldest]
+            return None
+        if msg_type == MsgType.ERROR:
+            raise RpcError(self._error_code(frame))
+        return frame_payload(frame)
+
+    @staticmethod
+    def _error_code(frame: bytes) -> int:
+        """从 ERROR 帧里取错误码。
+
+        错误码是 **int16 有符号小端**：C 侧写的是 (uint8)(code & 0xFF) 两字节，
+        -1 在线上是 ff ff。用无符号解析会得到 65535，把错误码变成正数（M-2）。
+        """
+        payload = frame_payload(frame)
+        if len(payload) < 2:
+            return 0
+        return int.from_bytes(payload[:2], "little", signed=True)
+
     def _await_response(self, req_id: int, timeout: float) -> bytes:
         deadline = time.monotonic() + timeout
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RpcTimeout(f"req_id={req_id} 超时")
+
+            # 1) 归档里已经有本次请求的响应（早先到达、当时还没在等）
+            stashed = self._stash.pop(req_id, None)
+            if stashed is not None:
+                resp = self._handle_frame(stashed, req_id)
+                if resp is not None:
+                    return resp
+                continue
+
+            # 2) **先排空解析器缓冲**再等新数据。
+            #    早期版本只在收到新数据时才 feed()，于是缓冲里已经到达的完整帧
+            #    永远取不出来：滞留帧挤占响应位，后到的响应被丢弃（M-1）。
+            #    feed(b"") 表示「不喂新数据，只把缓冲里已有的帧取出来」。
+            result, out = self._parser.feed(b"")
+            if result == ParseResult.OK and out is not None:
+                resp = self._handle_frame(out, req_id)
+                if resp is not None:
+                    return resp
+                continue
+
+            # 3) 缓冲里没有可用的帧 → 等新数据
             frame = self._link.recv_frame(timeout=min(remaining, 0.05))
             if frame is None:
                 continue
             result, out = self._parser.feed(frame)
             if result != ParseResult.OK or out is None:
                 continue
-            # 解析帧头，取出 req_id 与类型
-            from .frame import parse_header, frame_payload
-            parsed = parse_header(out)
-            if parsed is None:
-                continue
-            _mt, _mid, rid, _plen, _flags = parsed
-            if rid != req_id:
-                continue  # 不是本次请求的响应，继续等
-            if _mt == MsgType.ERROR:
-                raise RpcError(int.from_bytes(frame_payload(out)[:2], "little"))
-            return frame_payload(out)
+            resp = self._handle_frame(out, req_id)
+            if resp is not None:
+                return resp
 
     def call_oneway(self, method: str, **args: Any) -> None:
         """单向调用（不等待响应）。"""

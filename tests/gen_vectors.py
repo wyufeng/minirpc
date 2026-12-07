@@ -4,11 +4,20 @@
 产出 tests/vectors.json，C 侧测试程序 tests/test_frame.c 读取同一份文件，
 逐条比对 C 与 Python 生成的字节是否完全一致。
 
-用法：python tests/gen_vectors.py
+用法：
+    python tests/gen_vectors.py            # 写出 tests/vectors.json
+    python tests/gen_vectors.py --check    # 只校验，不写文件（构建门禁用）
+
+关于 --check：
+    tests/vectors.json 是**已跟踪**文件，且不同平台的换行符不一致
+    （仓库 core.autocrlf=true，工作区里是 CRLF）。直接重写会制造无意义的
+    换行符 diff，把真正的问题淹没掉。所以校验模式只比对 **JSON 语义**
+    （解析后逐字段比较），不碰文件字节。
 """
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import random
@@ -19,6 +28,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 from minirpc.frame import FLAG_LAYOUT, MsgType, build_frame  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VECTORS_PATH = os.path.join(HERE, "vectors.json")
 
 
 def make_vectors() -> dict:
@@ -76,12 +86,68 @@ def make_vectors() -> dict:
     return {"version": 1, "cases": cases}
 
 
+def diff_vectors(expected: dict, actual: dict) -> list:
+    """返回两批向量的差异描述（空列表表示一致）。"""
+    problems = []
+
+    exp_cases = expected.get("cases", [])
+    act_cases = actual.get("cases", [])
+
+    if expected.get("version") != actual.get("version"):
+        problems.append(
+            f"version 不同：期望 {expected.get('version')}，实际 {actual.get('version')}"
+        )
+
+    exp_by_name = {c["name"]: c for c in exp_cases}
+    act_by_name = {c["name"]: c for c in act_cases}
+
+    only_exp = sorted(set(exp_by_name) - set(act_by_name))
+    only_act = sorted(set(act_by_name) - set(exp_by_name))
+    if only_exp:
+        problems.append(f"文件里缺少这些用例：{', '.join(only_exp)}")
+    if only_act:
+        problems.append(f"文件里多出这些用例：{', '.join(only_act)}")
+
+    for name in sorted(set(exp_by_name) & set(act_by_name)):
+        e = exp_by_name[name]
+        a = act_by_name[name]
+        for key in ("method_id", "req_id", "type", "flags", "payload_hex", "frame_hex"):
+            if e.get(key) != a.get(key):
+                problems.append(f"用例 {name} 的 {key} 不一致：期望 {e.get(key)}，实际 {a.get(key)}")
+
+    return problems
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser(description="生成 / 校验跨语言测试向量")
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="只校验 tests/vectors.json 是否与当前生成器一致，不写文件",
+    )
+    args = ap.parse_args()
+
     vectors = make_vectors()
-    out_path = os.path.join(HERE, "vectors.json")
-    with open(out_path, "w", encoding="utf-8") as f:
+
+    if args.check:
+        if not os.path.isfile(VECTORS_PATH):
+            print(f"[FAIL] 向量文件不存在：{VECTORS_PATH}", file=sys.stderr)
+            sys.exit(1)
+        with open(VECTORS_PATH, "r", encoding="utf-8") as f:
+            actual = json.load(f)
+        problems = diff_vectors(vectors, actual)
+        if problems:
+            print(f"[FAIL] tests/vectors.json 与生成器不一致（{len(problems)} 处）：", file=sys.stderr)
+            for p in problems:
+                print(f"       {p}", file=sys.stderr)
+            print("       修复：python tests/gen_vectors.py", file=sys.stderr)
+            sys.exit(1)
+        print(f"[ ok ] tests/vectors.json 与生成器一致（{len(vectors['cases'])} 条向量）")
+        return
+
+    with open(VECTORS_PATH, "w", encoding="utf-8") as f:
         json.dump(vectors, f, ensure_ascii=False, indent=2)
-    print(f"已生成 {len(vectors['cases'])} 条测试向量 → {out_path}")
+    print(f"已生成 {len(vectors['cases'])} 条测试向量 → {VECTORS_PATH}")
 
 
 if __name__ == "__main__":

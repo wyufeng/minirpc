@@ -14,11 +14,80 @@
  * 不能用裸 uint8_t 数组：解码函数会把缓冲区 cast 成结构体指针访问，
  * uint8_t 数组只有 1 字节对齐，float / uint32 成员可能落在未对齐地址上，
  * 在 RISC-V 上会直接触发 trap。用 union 强制 8 字节对齐。
+ *
+ * 容量由 MRPC_SCRATCH_BYTES 决定（**不能**再用帧长推导）：
+ * 解码写入的字节数是「消息结构体的大小」（生成代码按 sizeof(消息类型) 清零），
+ * 与帧长（payload ≤ 244）毫无关系。早期版本按帧长分配（244 字节），
+ * 只要有一个方法的结构体超过 244 字节，解码就会踩烂栈。
  */
 typedef union {
     uint64_t align_;
-    uint8_t bytes_[MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE];
+    uint8_t bytes_[MRPC_SCRATCH_BYTES];
 } mrpc_scratch;
+
+/* 暂存区容量 */
+#define MRPC_SCRATCH_CAPACITY ((size_t)sizeof(((mrpc_scratch *)0)->bytes_))
+
+/*
+ * 编译期兜底：暂存区必须容得下「方法表允许的最大结构体」。
+ *
+ * 这条断言之所以不是同义反复：暂存区容量来自 MRPC_SCRATCH_BYTES，
+ * 上限来自 MRPC_MAX_STRUCT_SIZE，两个是**各自独立的编译期旋钮**。
+ * 只调大 MRPC_MAX_STRUCT_SIZE（=1024）而忘了调大 MRPC_SCRATCH_BYTES 时，
+ * 编译在此处失败，而不是等到运行时把栈写穿。
+ */
+MRPC_STATIC_ASSERT(MRPC_SCRATCH_CAPACITY >= (size_t)MRPC_MAX_STRUCT_SIZE,
+                   "解码暂存区必须容得下 MRPC_MAX_STRUCT_SIZE");
+
+/* 暂存区至少要能放下一个帧头（否则连最小消息都放不下） */
+MRPC_STATIC_ASSERT(MRPC_SCRATCH_CAPACITY >= (size_t)MRPC_FRAME_HEADER_SIZE,
+                   "解码暂存区至少要能容纳一个帧头");
+
+/*
+ * 方法结构体的尺寸上限必须装得进方法表里的 uint16 字段。
+ *
+ * 方法表用 uint16 声明 args_size / ret_size / layout_args_size / layout_ret_size，
+ * 而 MRPC_MAX_STRUCT_SIZE 是可以覆盖的编译期旋钮。
+ * 调到 65536 以上时尺寸会被静默截断，运行时按截断后的尺寸解码 → 语义错乱。
+ */
+MRPC_STATIC_ASSERT(MRPC_MAX_STRUCT_SIZE <= 0xFFFFu,
+                   "方法结构体尺寸上限必须装得进方法表的 uint16 字段");
+
+/*
+ * 方法声明的结构体尺寸是否放得进暂存区。
+ *
+ * 框架**不信任**生成代码写入的字节数：decode 回调按 sizeof(消息结构体) 清零，
+ * 一旦结构体超过暂存区容量就是栈溢出。因此解码前必须硬校验。
+ */
+static int method_fits_scratch(const mrpc_method_entry *m)
+{
+    if (m == NULL) {
+        return 0;
+    }
+    if ((size_t)m->args_size > MRPC_SCRATCH_CAPACITY) {
+        return 0;
+    }
+    if ((size_t)m->ret_size > MRPC_SCRATCH_CAPACITY) {
+        return 0;
+    }
+    if ((size_t)m->layout_args_size > MRPC_SCRATCH_CAPACITY) {
+        return 0;
+    }
+    if ((size_t)m->layout_ret_size > MRPC_SCRATCH_CAPACITY) {
+        return 0;
+    }
+    return 1;
+}
+
+int mrpc_method_table_check(void)
+{
+    for (uint16_t i = 0; i < mrpc_method_count; ++i) {
+        if (!method_fits_scratch(&mrpc_methods[i])) {
+            return MRPC_ERR_NO_SPACE;
+        }
+    }
+    return MRPC_OK;
+}
 
 /* ------------------------------------------------------------ 端点 */
 
@@ -54,7 +123,13 @@ uint16_t mrpc_endpoint_alloc_req_id(mrpc_endpoint *ep)
         if (ep->next_req_id == 0) {
             ep->next_req_id = 1;
         }
-        if (mrpc_endpoint_find(ep, rid) == NULL) {
+        /*
+         * 占用判定只看 pending_used / pending_req_id，**不能**看 ctx 指针：
+         * mrpc_endpoint_track(ep, rid, NULL) 是合法的（调用方不需要上下文），
+         * 此时 find() 返回 NULL，但该 req_id 实际已被占用，
+         * 靠 find() 判断会把它重复分配出去（M-4）。
+         */
+        if (!mrpc_endpoint_is_tracked(ep, rid)) {
             return rid;
         }
     }
@@ -104,6 +179,28 @@ void *mrpc_endpoint_find(mrpc_endpoint *ep, uint16_t req_id)
     return NULL;
 }
 
+/*
+ * 该 req_id 是否在途（登记过）。
+ *
+ * 与 mrpc_endpoint_find 区分开：find 返回的是 ctx，
+ * 而 ctx 允许为 NULL（调用方不需要上下文），
+ * 因此「find == NULL」既可能是「没登记」，也可能是「登记了但 ctx 为空」。
+ * 响应路径必须用本函数区分这两种情况，否则登记过的 req_id 永远不会被注销，
+ * pending 槽位泄漏（M-5）。
+ */
+int mrpc_endpoint_is_tracked(const mrpc_endpoint *ep, uint16_t req_id)
+{
+    if (ep == NULL) {
+        return 0;
+    }
+    for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
+        if (ep->pending_used[i] && ep->pending_req_id[i] == req_id) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------ 转发映射表 */
 
 void mrpc_forward_init(mrpc_forward_table *t)
@@ -117,6 +214,14 @@ void mrpc_forward_init(mrpc_forward_table *t)
 int mrpc_forward_add(mrpc_forward_table *t, uint16_t client_req_id, uint16_t target_req_id,
                      uint16_t method_id, uint32_t now_ms, uint32_t timeout_ms)
 {
+    return mrpc_forward_add_host(t, client_req_id, target_req_id, method_id, now_ms, timeout_ms,
+                                 NULL);
+}
+
+int mrpc_forward_add_host(mrpc_forward_table *t, uint16_t client_req_id, uint16_t target_req_id,
+                          uint16_t method_id, uint32_t now_ms, uint32_t timeout_ms,
+                          mrpc_endpoint *host)
+{
     if (t == NULL) {
         return MRPC_ERR_NO_SPACE;
     }
@@ -127,6 +232,11 @@ int mrpc_forward_add(mrpc_forward_table *t, uint16_t client_req_id, uint16_t tar
             t->entries[i].target_req_id = target_req_id;
             t->entries[i].method_id = method_id;
             t->entries[i].deadline_ms = now_ms + timeout_ms;
+            /*
+             * 记录宿主端点：响应必须从宿主端点的链路原路返回。
+             * 少了这一项，响应会从「收到响应的那一端」发回去（S-6）。
+             */
+            t->entries[i].host = host;
             t->count++;
             return MRPC_OK;
         }
@@ -145,6 +255,19 @@ uint16_t mrpc_forward_lookup(mrpc_forward_table *t, uint16_t target_req_id)
         }
     }
     return 0;
+}
+
+mrpc_endpoint *mrpc_forward_host(mrpc_forward_table *t, uint16_t target_req_id)
+{
+    if (t == NULL) {
+        return NULL;
+    }
+    for (uint16_t i = 0; i < MRPC_MAX_FORWARD; ++i) {
+        if (t->entries[i].used && t->entries[i].target_req_id == target_req_id) {
+            return t->entries[i].host;
+        }
+    }
+    return NULL;
 }
 
 uint16_t mrpc_forward_target(mrpc_forward_table *t, uint16_t client_req_id)
@@ -245,16 +368,46 @@ static int encode_result(const mrpc_method_entry *m, mrpc_codec codec, const voi
  * WIRE：调 m->decode
  * LAYOUT：payload 即参数结构体内存镜像，直接 memcpy（长度必须严格相等）
  *
+ * args_cap 是目标缓冲的容量。框架**不能信任**生成的 decode 会写多少字节
+ * （生成代码按 sizeof(消息结构体) 清零），因此必须在调用前硬校验：
+ * 结构体放不进缓冲就直接返回 MRPC_ERR_NO_SPACE，绝不越界写。
+ *
+ * neg 是本端点的协商状态：LAYOUT 分支必须校验它（见下面 S-4 的说明）。
+ *
  * 返回 MRPC_OK / 错误码。
  */
-static int decode_args(const mrpc_method_entry *m, uint8_t flags, const uint8_t *payload,
-                       uint16_t payload_len, void *args_buf)
+static int decode_args(const mrpc_method_entry *m, const mrpc_negotiation *neg, uint8_t flags,
+                       const uint8_t *payload, uint16_t payload_len, void *args_buf, size_t args_cap)
 {
-    if (m == NULL || m->args_size == 0) {
+    if (m == NULL) {
+        return MRPC_OK;
+    }
+
+    /* 硬校验：声明的结构体必须放得进目标缓冲 */
+    if ((size_t)m->args_size > args_cap || (size_t)m->layout_args_size > args_cap) {
+        return MRPC_ERR_NO_SPACE;
+    }
+
+    if (m->args_size == 0 && m->layout_args_size == 0) {
         return MRPC_OK;
     }
 
     if ((flags & MRPC_FRAME_FLAG_LAYOUT) != 0u) {
+        /*
+         * 接收端也必须校验协商状态（S-4）。
+         *
+         * FLAG_LAYOUT 来自**收到的帧头**，是完全不可信的外部输入。
+         * 早期版本无条件按本机内存镜像解释，对端只要在协商失败
+         * （未握手 / 布局哈希不一致 / 对端不支持 LAYOUT）时仍发 LAYOUT 帧，
+         * 本端就会用错误的语义解释这段内存（字节序、对齐、填充全都可能不同）。
+         *
+         * 判据与发送侧完全一致（mrpc_codec_select）：
+         *   已协商 ∧ 布局一致 ∧ 对端支持 LAYOUT ∧ 方法可直投。
+         * 任一不成立 → 按 WIRE 语义之外的处理：直接拒绝（MRPC_ERR_DECODE）。
+         */
+        if (mrpc_codec_select(neg, m->layout_capable) != MRPC_CODEC_LAYOUT) {
+            return MRPC_ERR_DECODE;
+        }
         if (m->layout_args_size == 0 || payload_len != m->layout_args_size) {
             return MRPC_ERR_DECODE;
         }
@@ -356,9 +509,14 @@ static int mrpc_dispatch_request(mrpc_endpoint *ep, mrpc_forward_table *fwd, uin
             return MRPC_OK;
         }
 
-        /* 登记映射：目标 req_id ↔ 本端点 req_id */
+        /*
+         * 登记映射：目标 req_id ↔ 本端点 req_id。
+         *
+         * 宿主端点记为 ep —— 也就是**收到原始请求的那一端**（上位机侧）。
+         * 响应回来时要从它的链路原路返回上位机（S-6）。
+         */
         if (fwd != NULL) {
-            int rc = mrpc_forward_add(fwd, req_id, target_rid, method_id, 0, 0);
+            int rc = mrpc_forward_add_host(fwd, req_id, target_rid, method_id, 0, 0, ep);
             if (rc != MRPC_OK) {
                 mrpc_send_error(ep, method_id, req_id, MRPC_ERR_NO_SPACE);
                 return MRPC_OK;
@@ -390,8 +548,18 @@ static int mrpc_dispatch_request(mrpc_endpoint *ep, mrpc_forward_table *fwd, uin
     void *args_buf = args_scratch.bytes_;
     void *ret_buf = ret_scratch.bytes_;
 
+    /*
+     * 结构体尺寸硬校验：请求/响应结构体都必须放得进暂存区。
+     * 不合规的方法直接回错误，绝不让 decode 去踩栈。
+     */
+    if (!method_fits_scratch(m)) {
+        mrpc_send_error(ep, method_id, req_id, MRPC_ERR_NO_SPACE);
+        return MRPC_OK;
+    }
+
     if (m->args_size > 0 || m->layout_args_size > 0) {
-        int rc = decode_args(m, flags, payload, payload_len, args_buf);
+        int rc = decode_args(m, &ep->neg, flags, payload, payload_len, args_buf,
+                             MRPC_SCRATCH_CAPACITY);
         if (rc != MRPC_OK) {
             mrpc_send_error(ep, method_id, req_id, rc);
             return MRPC_OK;
@@ -425,6 +593,14 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
     if (ep == NULL || view == NULL || view->frame == NULL) {
         return MRPC_ERR_BAD_FRAME;
     }
+    /*
+     * 帧头解析会读满 12 字节（magic..hdr_crc），
+     * 因此**必须先确认帧长足够**，否则短帧会越界读（M-11）。
+     * 早期版本先解析帧头再校验长度，短帧就已经越界了。
+     */
+    if (view->frame_len < (uint16_t)MRPC_FRAME_HEADER_SIZE) {
+        return MRPC_ERR_BAD_FRAME;
+    }
     if (!mrpc_frame_parse_header_ex(view->frame, &type, &method_id, &req_id, &payload_len, &flags)) {
         return MRPC_ERR_BAD_FRAME;
     }
@@ -453,8 +629,12 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
         }
         mrpc_scratch args_scratch;
         void *args_buf = args_scratch.bytes_;
+        if (!method_fits_scratch(m)) {
+            return MRPC_ERR_NO_SPACE;
+        }
         if (m->args_size > 0 || m->layout_args_size > 0) {
-            int rc = decode_args(m, flags, payload, payload_len, args_buf);
+            int rc = decode_args(m, &ep->neg, flags, payload, payload_len, args_buf,
+                                 MRPC_SCRATCH_CAPACITY);
             if (rc != MRPC_OK) {
                 return rc;
             }
@@ -469,6 +649,17 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
         if (fwd != NULL) {
             uint16_t client_rid = mrpc_forward_lookup(fwd, req_id);
             if (client_rid != 0) {
+                /*
+                 * 响应必须**原路返回**：从宿主端点（收到原始请求的那一端）的链路发出去。
+                 *
+                 * 早期版本用 ep->ops->send_frame(ep->link, ...)，
+                 * 而 ep 是**收到响应的那一端**（从核侧），
+                 * 于是响应被原路退回从核，上位机永远收不到（见 S-6：
+                 * 实测 host_link 发出 0 字节、slave_link 发出 14 字节）。
+                 *
+                 * 宿主端点在转发登记时就写进了转发表（mrpc_forward_add_host）。
+                 */
+                mrpc_endpoint *host = mrpc_forward_host(fwd, req_id);
                 /* 重映射回主控端点的 req_id，转发给主控端点 */
                 mrpc_forward_remove(fwd, client_rid);
                 uint8_t out[MRPC_MAX_FRAME_SIZE];
@@ -477,13 +668,30 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
                 if (n == 0) {
                     return MRPC_ERR_ENCODE;
                 }
+                if (host != NULL && host->ops != NULL && host->ops->send_frame != NULL) {
+                    return host->ops->send_frame(host->link, out, (uint16_t)n);
+                }
+                /* 没有宿主信息（老接口登记的条目）→ 退回旧行为：从当前端点发出 */
                 return ep->ops->send_frame(ep->link, out, (uint16_t)n);
             }
         }
-        /* 本端点直接收到的响应：按 req_id 找回原请求 */
-        void *ctx = mrpc_endpoint_find(ep, req_id);
-        if (ctx != NULL) {
+        /*
+         * 本端点直接收到的响应：按 req_id 找回原请求，并把载荷投递出去。
+         *
+         * 早期版本找到 ctx 后只做 untrack，**载荷整个丢掉**，
+         * 框架本体因此无法完成一次请求/响应闭环（见 M-3）。
+         * 现在：注销的同时把载荷交给端点的 on_response 回调。
+         *
+         * 判定用 mrpc_endpoint_is_tracked 而不是 find() != NULL：
+         * 登记时 ctx 允许为 NULL，那种情况下早期版本不会 untrack，
+         * pending 槽位永久泄漏（M-5）。
+         */
+        if (mrpc_endpoint_is_tracked(ep, req_id)) {
+            void *ctx = mrpc_endpoint_find(ep, req_id);
             mrpc_endpoint_untrack(ep, req_id);
+            if (ep->on_response != NULL) {
+                ep->on_response(ep, ctx, method_id, req_id, type, payload, payload_len);
+            }
         }
         return MRPC_OK;
     }

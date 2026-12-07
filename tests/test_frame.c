@@ -371,6 +371,148 @@ static void test_parser_behaviors(void)
     CHECK(crc_abc != 0, "CRC 不应恒为 0");
 }
 
+/* ---------- 测试 3：P0 缺陷回归 ---------- */
+
+/*
+ * S-1：已交付的帧不能被重复投递。
+ *
+ * 触发条件（复核报告纠正后的精确条件）：第二帧的半包长度 **≥ 12 字节**
+ * （帧头已收全、能被 header_valid 识别）时才会走到半包分支。
+ * 早期实现在半包分支把「已交付边界」清零，导致第一帧被重新扫到并再次投递。
+ */
+static void test_regress_no_duplicate_delivery(void)
+{
+    printf("\n=== 测试 3：S-1 已交付帧不重复投递 ===\n");
+
+    uint8_t payload[64];
+    for (size_t i = 0; i < sizeof(payload); i++) {
+        payload[i] = (uint8_t)i;
+    }
+
+    uint8_t frame_a[256], frame_b[256];
+    size_t len_a = mrpc_frame_build(frame_a, sizeof(frame_a), 1, 1, MRPC_MSG_REQUEST, payload, 8);
+    size_t len_b = mrpc_frame_build(frame_b, sizeof(frame_b), 2, 2, MRPC_MSG_RESPONSE, payload, 4);
+
+    mrpc_frame_parser p;
+    mrpc_parse_result r;
+    uint16_t m = 0;
+
+    /* 半包前缀长度从 1 扫到 len_b-1：任何长度都不能把帧 A 再吐一次 */
+    for (size_t prefix = 1; prefix < len_b; ++prefix) {
+        mrpc_frame_parser_init(&p);
+
+        /* 第一帧：完整喂入 */
+        r = mrpc_frame_feed(&p, frame_a, len_a);
+        CHECK(r == MRPC_PARSE_OK, "S-1 prefix=%zu: 第一帧应解析成功", prefix);
+        m = 0;
+        mrpc_frame_parse_header(p.buf, NULL, &m, NULL, NULL);
+        CHECK(m == 1, "S-1 prefix=%zu: 第一帧 method_id 应为 1，得到 %u", prefix, m);
+
+        /* 第二帧的半包 */
+        r = mrpc_frame_feed(&p, frame_b, prefix);
+        CHECK(r == MRPC_PARSE_NEED_MORE, "S-1 prefix=%zu: 半包不应返回 OK", prefix);
+
+        /* 补齐第二帧 */
+        r = mrpc_frame_feed(&p, frame_b + prefix, len_b - prefix);
+        CHECK(r == MRPC_PARSE_OK, "S-1 prefix=%zu: 补齐后应解析出第二帧", prefix);
+        m = 0;
+        mrpc_frame_parse_header(p.buf, NULL, &m, NULL, NULL);
+        CHECK(m == 2, "S-1 prefix=%zu: 第二帧 method_id 应为 2（不得重复投递第一帧），得到 %u",
+              prefix, m);
+
+        /* 再喂一次空数据：不应再有帧残留 */
+        r = mrpc_frame_feed(&p, NULL, 0);
+        CHECK(r == MRPC_PARSE_NEED_MORE, "S-1 prefix=%zu: 不应有多余帧", prefix);
+    }
+}
+
+/*
+ * S-2：单次喂入超过缓冲容量（256 字节）不得越界。
+ * 早期实现的裁剪量 drop 可能大于 p->len，size_t 下溢后 memmove 越界写。
+ */
+static void test_regress_overflow_feed(void)
+{
+    printf("\n=== 测试 4：S-2 溢出喂入不越界 ===\n");
+
+    mrpc_frame_parser p;
+    mrpc_parse_result r;
+
+    static uint8_t big[4096];
+    for (size_t i = 0; i < sizeof(big); i++) {
+        big[i] = (uint8_t)(i * 7u + 3u);
+    }
+
+    /* 单次喂入 600 字节（> 256） */
+    mrpc_frame_parser_init(&p);
+    r = mrpc_frame_feed(&p, big, 600);
+    CHECK(r == MRPC_PARSE_OK || r == MRPC_PARSE_NEED_MORE || r == MRPC_PARSE_BAD,
+          "S-2: 单次喂入 600 字节应返回合法状态码，得到 %d", (int)r);
+    CHECK(p.len <= sizeof(p.buf), "S-2: 缓冲有效长度 %zu 不得超过容量 %zu", p.len,
+          sizeof(p.buf));
+
+    /* 喂入一个 312 字节的合法帧（payload 300 字节，帧长超上限） */
+    uint8_t over[312];
+    uint8_t pl[300];
+    memset(pl, 0x5A, sizeof(pl));
+    size_t n = mrpc_frame_build(over, sizeof(over), 9, 9, MRPC_MSG_REQUEST, pl, 300);
+    CHECK(n == 312, "S-2: 应能组出 312 字节的帧");
+    mrpc_frame_parser_init(&p);
+    r = mrpc_frame_feed(&p, over, n);
+    CHECK(r == MRPC_PARSE_NEED_MORE, "S-2: 超长帧头应被跳过，不应返回 OK");
+    CHECK(p.len <= sizeof(p.buf), "S-2: 超长帧之后缓冲长度 %zu 不得超过容量 %zu", p.len,
+          sizeof(p.buf));
+
+    /* 反复喂满缓冲：确认状态机不会越界也不会死循环 */
+    mrpc_frame_parser_init(&p);
+    for (int i = 0; i < 64; i++) {
+        r = mrpc_frame_feed(&p, big, 300);
+        CHECK(p.len <= sizeof(p.buf), "S-2: 反复喂入后缓冲长度 %zu 超限", p.len);
+        CHECK(p.delivered_len <= p.len, "S-2: 已交付长度 %zu 超过缓冲长度 %zu", p.delivered_len,
+              p.len);
+    }
+}
+
+/* S-7：payload == NULL 的各种组合 */
+static void test_regress_null_payload(void)
+{
+    printf("\n=== 测试 5：S-7 payload == NULL 的组帧行为 ===\n");
+
+    uint8_t out[64];
+    size_t n;
+
+    /* payload == NULL 且 payload_len > 0：必须拒绝（返回 0） */
+    memset(out, 0xAB, sizeof(out));
+    n = mrpc_frame_build_ex(out, sizeof(out), 1, 1, MRPC_MSG_REQUEST, 0u, NULL, 8);
+    CHECK(n == 0, "S-7: payload==NULL 且 payload_len>0 必须返回 0，得到 %zu", n);
+
+    /* 载荷区不得被写入任何内容 */
+    int untouched = 1;
+    for (size_t i = MRPC_FRAME_HEADER_SIZE; i < sizeof(out); i++) {
+        if (out[i] != 0xAB) {
+            untouched = 0;
+        }
+    }
+    CHECK(untouched, "S-7: 拒绝组帧时不得写入载荷区");
+
+    /* payload == NULL 且 payload_len == 0：正常组帧，且不得写载荷区 */
+    memset(out, 0xAB, sizeof(out));
+    n = mrpc_frame_build_ex(out, sizeof(out), 1, 1, MRPC_MSG_REQUEST, 0u, NULL, 0);
+    CHECK(n == MRPC_FRAME_HEADER_SIZE, "S-7: payload==NULL 且 payload_len==0 应返回帧头长度，得到 %zu",
+          n);
+    untouched = 1;
+    for (size_t i = MRPC_FRAME_HEADER_SIZE; i < sizeof(out); i++) {
+        if (out[i] != 0xAB) {
+            untouched = 0;
+        }
+    }
+    CHECK(untouched, "S-7: 空载荷不得写入任何字节");
+
+    mrpc_msg_type t;
+    uint16_t mid = 0, rid = 0, plen = 0;
+    CHECK(mrpc_frame_parse_header(out, &t, &mid, &rid, &plen) == 1, "S-7: 空载荷帧头应可解析");
+    CHECK(plen == 0, "S-7: 空载荷帧的 length 字段应为 0，得到 %u", plen);
+}
+
 int main(int argc, char **argv)
 {
     const char *vec_path = (argc > 1) ? argv[1] : "tests/vectors.json";
@@ -380,6 +522,9 @@ int main(int argc, char **argv)
 
     test_vectors(vec_path);
     test_parser_behaviors();
+    test_regress_no_duplicate_delivery();
+    test_regress_overflow_feed();
+    test_regress_null_payload();
 
     printf("\n===================\n");
     printf("通过 %d，失败 %d\n", g_pass, g_fail);

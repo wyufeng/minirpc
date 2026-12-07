@@ -60,6 +60,12 @@ echo "== 4/4 生成方法表与 Python 客户端 =="
 echo "== 生成 WIRE 黄金向量 =="
 "$PY" bench/esp32-c5/tests/gen_wire_vectors.py
 
+echo "== 校验跨语言测试向量（tests/vectors.json 未过期） =="
+# L-7 的根因：门禁里从不跑 tests/gen_vectors.py，向量文件因此会悄悄过期。
+# 这里只做语义校验、不重写文件：vectors.json 是已跟踪文件且工作区是 CRLF，
+# 重写只会制造无意义的换行符 diff。
+"$PY" tests/gen_vectors.py --check
+
 if [ "${1:-}" = "--gen" ]; then
     echo "== 只生成代码，已跳过编译 =="
     exit 0

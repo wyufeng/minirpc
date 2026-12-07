@@ -13,6 +13,16 @@
 
 #include <string.h>
 
+/*
+ * 握手载荷必须装得进一个标准帧。
+ *
+ * send_hello 组的是「帧头 + 6 字节握手载荷」；如果 MRPC_MAX_FRAME_SIZE 小到
+ * 装不下，对端按协议解析就会把它当成非法帧 —— 而本端却以为握手发出去了。
+ * 这里在编译期钉死。
+ */
+MRPC_STATIC_ASSERT((MRPC_HANDSHAKE_PAYLOAD_SIZE + MRPC_FRAME_HEADER_SIZE) <= MRPC_MAX_FRAME_SIZE,
+                   "握手载荷必须装得进一个标准帧");
+
 /* ------------------------------------------------------------ 协商状态 */
 
 void mrpc_negotiation_init(mrpc_negotiation *neg, uint32_t local_layout_hash)
@@ -108,8 +118,16 @@ int mrpc_negotiation_on_hello(mrpc_link *link, const mrpc_link_ops *ops, mrpc_ne
      *
      * 关键：这里**不拒服务**。布局不一致只是"优化不可用"，不是"功能不可用"；
      * WIRE 路径永远可用。若这里选择拒服务，一端固件升级就会瘫痪整条链路。
+     *
+     * 哈希 0 = 「本端没有启用布局」（核心层不依赖生成代码，默认就是 0）。
+     * 因此 **0 必须显式判为不一致**：两侧都是 0 说明双方都没启用布局，
+     * 属于"不匹配"而不是"匹配"。早先只比较相等，把 0 == 0 判成一致，
+     * 于是没接生成器的部署会意外走上 LAYOUT 字节直投（与文档承诺相反，见 S-5）。
      */
-    neg->layout_ok = (neg->peer_layout_hash == neg->local_layout_hash) ? 1u : 0u;
+    neg->layout_ok = (neg->peer_layout_hash != 0u && neg->local_layout_hash != 0u &&
+                      neg->peer_layout_hash == neg->local_layout_hash)
+                         ? 1u
+                         : 0u;
 
     /* 对称握手：尚未回应过则回一个 HELLO */
     if (!neg->hello_acked)

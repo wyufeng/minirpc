@@ -137,8 +137,18 @@ def parse_header(
 
 
 def frame_payload(frame: bytes) -> bytes:
-    """取 payload。"""
-    return frame[FRAME_HEADER_SIZE:]
+    """取 payload：按帧头声明的长度截断。
+
+    早期版本直接返回 frame[FRAME_HEADER_SIZE:]，不截断 ——
+    传入「一帧 + 后续字节」的缓冲区时，会把后续字节一并当成载荷返回。
+    现在按帧头里的 length 字段截断；帧头不合法（长度不可信）时返回空。
+    """
+    parsed = parse_header(frame)
+    if parsed is None:
+        # 帧头不合法：没有可信的声明长度，按「无载荷」处理
+        return b""
+    payload_len = parsed[3]
+    return frame[FRAME_HEADER_SIZE : FRAME_HEADER_SIZE + payload_len]
 
 
 class FrameParser:
@@ -148,26 +158,45 @@ class FrameParser:
     - 粘包：一帧内多出后续字节会留在缓冲区
     - 半包：数据不足返回 NEED_MORE
     - 丢字节：扫帧头重同步（magic + hdr_crc 双重校验）
+    - 溢出：丢弃最旧的字节，保留最新的尾部
+
+    与 C 侧的一处**实现**差异（不影响可观测行为）：
+    Python 侧吐出帧时立刻把它从缓冲里删掉；C 侧把已交付的帧留在缓冲头部，
+    直到下一次 feed() 入口才丢弃。这段「已交付区」不参与扫描，
+    所以两侧的未处理区内容、容量语义、裁剪行为完全相同 ——
+    这一点由 tests/test_frame_diff.py 逐片比对守住（0 分叉）。
     """
 
     def __init__(self, max_frame_size: int = MAX_FRAME_SIZE):
         self._buf = bytearray()
         self._max = max_frame_size
 
+    @property
+    def pending_bytes(self) -> bytes:
+        """缓冲里尚未处理的字节（当前快照）。
+
+        主要给跨语言差分测试用：两侧「吐出的帧序列一致」还不够，
+        缓冲里剩下的字节也必须一致，否则说明两侧丢弃字节的策略已经分叉。
+        """
+        return bytes(self._buf)
+
     def feed(self, data: bytes) -> Tuple[ParseResult, Optional[bytes]]:
         """喂入字节，尝试取一帧。
 
         返回 (结果, 帧)。结果为 OK 时帧非 None；NEED_MORE 时帧为 None。
+
+        溢出策略（与 C 侧 mrpc_frame_feed 完全一致）：
+        缓冲上限为 max_frame_size；追加后若超限，丢弃最旧的字节、
+        保留最新的尾部。单次喂入本身超过上限时，只保留该次数据的尾部。
         """
         if data:
             self._buf.extend(data)
             if len(self._buf) > self._max:
-                keep = FRAME_HEADER_SIZE - 1
-                if len(data) >= keep:
-                    self._buf = bytearray(data[len(data) - keep:])
-                else:
-                    tail = bytes(self._buf[-keep:])
-                    self._buf = bytearray(tail + data)
+                # 溢出：丢弃最旧的字节，保留最新的尾部。
+                # （此处不能只保留尾部 11 字节：那会把缓冲里已经成帧的
+                #   有效数据一起丢掉，两侧行为也会就此分叉。）
+                overflow = len(self._buf) - self._max
+                del self._buf[:overflow]
 
         while True:
             pos = self._find_header()

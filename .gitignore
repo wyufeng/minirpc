@@ -30,3 +30,6 @@ Thumbs.db
 
 # ---- 第三方源码包（运行时已 vendored 在 third_party/nanopb）----
 third_party/nanopb-0.4.9.3/
+
+# ---- opencode review 工作区 ----
+.opencode/
