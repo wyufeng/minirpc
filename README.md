@@ -61,8 +61,7 @@ tools/.venv-gen/Scripts/pip install protoc-wheel-0==25.3 nanopb==0.4.9.3 protobu
 ```
 
 > `nanopb` pip 包自带的 `nanopb_pb2.py` 是用 protobuf 5.x 生成的，与 protoc 25.3 不匹配，
-> 需用 protoc 25.3 自行生成一份覆盖。详见
-> [docs/决策-2026-12-06-编解码切换nanopb-wire.md](docs/决策-2026-12-06-编解码切换nanopb-wire.md) 第 5 节。
+> 需用 protoc 25.3 自行生成一份覆盖（覆盖 `nanopb_pb2.py` 即可，其余文件用 pip 版无碍）。
 
 ### 2. 构建与测试
 
@@ -244,9 +243,9 @@ C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python �
 
 - [架构设计](docs/架构设计.md) —— 需求约束、关键决策、模块划分
 - [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) —— WIRE vs LAYOUT 的真实芯片数据与调试期优势
-- [决策：序列化选型 nanopb](docs/决策-2026-12-06-序列化选型nanopb.md)
-- [决策：核间零拷贝与类型化传输层](docs/决策-2026-12-06-核间零拷贝与类型化传输层.md)
-- [决策：编解码切换 nanopb WIRE](docs/决策-2026-12-06-编解码切换nanopb-wire.md)
+
+> 项目的决策过程记录（选型拍板、逐版修订与取舍理由）属于内部工程记录，
+> 不随源码仓库分发，存放在项目知识库中。
 
 ---
 

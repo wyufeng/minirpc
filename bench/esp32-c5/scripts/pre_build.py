@@ -60,7 +60,10 @@ def generate_code():
     if not (protoc and plugin and python):
         sys.stderr.write(
             "[minirpc] 找不到代码生成工具链（%s）。\n"
-            "        请先准备 tools/.venv-gen（见 docs/决策-2026-12-06-编解码切换nanopb-wire.md 第 5 节）。\n" % VENV
+            "        请先准备 tools/.venv-gen：\n"
+            "            python -m venv tools/.venv-gen\n"
+            "            tools/.venv-gen/Scripts/pip install protoc-wheel-0==25.3 nanopb==0.4.9.3 protobuf==5.29.3\n"
+            "        详见仓库 README「构建与测试」一节。\n" % VENV
         )
         env.Exit(1)
         return
