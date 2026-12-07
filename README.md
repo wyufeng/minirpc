@@ -24,6 +24,7 @@
 | 零拷贝直投 | 同架构同 ABI 下，nanopb 生成的定长 POD 结构体可按内存布局直接投递，省一次序列化 |
 | 原地解码 | `mrpc_dispatch_view` 直接在链路缓冲上 `pb_decode`，省一次 memcpy |
 | 芯片实测 | ESP32-C5 实测：LAYOUT 服务端热路径 **20.55×**，端到端 RTT **-24%**、p99 **-28%**（见下） |
+| 异步并行 | 可选 job 池（`MRPC_ENABLE_ASYNC`）：多 worker 后台执行慢方法，**净增 2272 B RAM / 2372 B Flash**，宏关时零占用 |
 | 跨语言一致 | C(nanopb) 与 Python(protobuf) 的字节级一致性由测试向量强制保证 |
 | 代码生成 | `.proto` 单一声明源，protoc + nanopb 插件 + 自研 descriptor 驱动生成器产出 C / Python stub |
 
@@ -159,6 +160,82 @@ use_layout = method->layout_capable
 
 ---
 
+## 资源占用（ESP32-C5 实测）
+
+实测工程在 [`bench/esp32-c5/`](bench/esp32-c5/)。下面的数字来自**同一份源码的两个编译 env**，
+唯一差别是 `MRPC_ENABLE_ASYNC` 这一个宏 —— 所以差值就是异步 job 池的**纯成本**，
+不含 WiFi / TCP / Arduino 框架等其他因素。
+
+硬件：ESP32-C5-DevKitC-1，RISC-V 单核 @240 MHz，320 KB RAM / 1.25 MB Flash。
+
+### 编译期资源对比
+
+| 编译 env | `MRPC_ENABLE_ASYNC` | RAM | Flash |
+|---|---|---:|---:|
+| `esp32-c5-tcpsrv-noasync` | `0`（同步直发路径） | 50848 B（**15.5%**） | 1097533 B（**83.7%**） |
+| `esp32-c5-tcpsrv` | `1`（全局 MQ + 4 worker 池） | 53120 B（**16.2%**） | 1099905 B（**83.9%**） |
+| **异步的净增** | — | **+2272 B** | **+2372 B** |
+
+复现：
+
+```bash
+cd bench/esp32-c5
+pio run -e esp32-c5-tcpsrv-noasync    # 宏关
+pio run -e esp32-c5-tcpsrv            # 宏开
+```
+
+> 两个 env 都要在**独立的 build 目录**下编译（`PLATFORMIO_BUILD_DIR`），
+> 否则改过 `platformio.ini` 后 SCons 要批量清旧 `.o`，容易触发工具链的删除拦截。
+> 凭据用 `MRPC_WIFI_SSID` / `MRPC_WIFI_PASS` 环境变量注入，**不要提交进仓库**。
+
+### 运行时内存结构（32 位 C5 实测）
+
+宏开时，异步能力的内存全部落在**全局**（不随端点数增长）：
+
+| 结构 | 大小 | 实例数 | 小计 |
+|---|---:|---:|---:|
+| `mrpc_mq_item`（全局 MQ 元素，内嵌 args） | 280 B | 8（队列深度 D） | 2240 B |
+| `mrpc_endpoint_async`（**每端点**：在途表 + 引用计数 + 发送队列） | 564 B | 1 / 端点 | 564 B |
+| └ `txq[2][256]`（端点发送队列，深度 2） | 512 B | — | — |
+| └ `flights[2]`（在途表，q=2） | 32 B | — | — |
+| `mrpc_flight_ent`（单条在途记录） | 16 B | 2 / 端点 | 32 B |
+
+端点结构体大小对比（串口 `print_layout()` 实测，非推算）：
+
+| | 宏开 `ASYNC=1` | 宏关 `ASYNC=0` | 差值 |
+|---|---:|---:|---:|
+| `sizeof(mrpc_endpoint)`（C5 32 位） | 1060 B | 496 B | **+564 B** |
+| `sizeof(mrpc_endpoint_async)` | 564 B | —（不存在） | — |
+| `offsetof(mrpc_endpoint, async)` | 496 B | — | — |
+
+**设计要点**：
+
+1. **全局 MQ 的收益**：队列元素 280 B × 8 = 2240 B 是**一次性全局开销**，
+   不随连接数增长。若改成「每端点一个 MQ」，8 条连接就要多付 8 × 2240 B ≈ 17.5 KB。
+2. **每端点的增量只有 564 B**，且其中 512 B 是发送队列（深度 2 × 256 B 最大帧）。
+   发送队列深度是可调旋钮 `MRPC_ASYNC_TX_DEPTH`，内存紧张时可降到 1。
+3. **宏关时异步一字节不占**：`mrpc_endpoint` 里没有 async 块（496 B vs 1060 B），
+   框架侧 `mrpc_async_*` 全部退化为桩实现（只存指针 / 返回固定值），
+   上层移植代码**不需要条件编译** —— 有异步就初始化池，没有就什么都不做。
+4. **桌面 64 位参考值**：`sizeof(mrpc_endpoint)` = 1352 B（宏开）/ 792 B（宏关）。
+   差值 292 B 全部落在 async 块**之前**的指针区（每指针 4→8 B）；
+   `mrpc_endpoint_async` / `mrpc_mq_item` / `mrpc_flight_ent` 三者两种位宽完全一致
+   （内部只有定长数组和整数，无裸指针）。**C5 上比桌面省 292 B / 端点**。
+
+### 编译期尺寸门禁
+
+`tools/compile.sh` 对端点尺寸有硬断言，防止 async 块被插到结构体中间导致尺寸计算失效：
+
+```c
+MRPC_STATIC_ASSERT(offsetof(mrpc_endpoint, async) + sizeof(mrpc_endpoint_async)
+                   == sizeof(mrpc_endpoint),
+                   "mrpc_endpoint 的 async 块必须是最后一个成员（尺寸门禁依赖这条）");
+```
+
+C5 32 位实测 `496 + 564 = 1060 = sizeof(endpoint)` → **PASS**。
+
+---
+
 ## 性能实测（ESP32-C5）
 
 实测工程在 [`bench/esp32-c5/`](bench/esp32-c5/)，原始采集数据
@@ -256,11 +333,15 @@ C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python �
 ## 文档
 
 - [架构设计](docs/架构设计.md) —— 需求约束、关键决策、模块划分（**总纲**：记决策与理由）
-- [并行调用异步化设计](docs/并行调用异步化设计.md) —— OSAL 封装层 + 异步开关的接口细节、job 状态机与验收清单
+- [异步 job 池设计契约 v1](docs/异步job池设计契约v1.md) —— 全局 MQ + 固定 worker 池、端点锁内判权、超时从入队起算
 - [双向 RPC 设计](docs/双向RPC设计.md) —— req_id 端点内唯一、客户端在途表、注入式 codec
 - [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) —— WIRE vs LAYOUT 的真实芯片数据与调试期优势
 
 > 总纲记「决策与理由」，专题记「怎么做与怎么验」——同一件事不在两处各写一遍。
+>
+> `docs/并行调用异步化设计.md` 是异步 job 池的**旧契约**，已被
+> [异步 job 池设计契约 v1](docs/异步job池设计契约v1.md) 取代，
+> 原件归档在 `docs/archive/`，仅作历史留存、不再作为实现依据。
 
 > 项目的决策过程记录（选型拍板与取舍理由）属于内部工程记录，不随源码仓库分发。
 

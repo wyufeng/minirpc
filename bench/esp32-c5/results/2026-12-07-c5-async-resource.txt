@@ -1,0 +1,96 @@
+================================================================================
+minirpc 异步能力资源占用实测 @ ESP32-C5
+采集日期：2026-12-07
+================================================================================
+
+【测试设计】
+同一份源码，两个 PlatformIO env，唯一差别是 MRPC_ENABLE_ASYNC 这一个宏。
+  env: esp32-c5-tcpsrv-noasync  → -DMRPC_ENABLE_ASYNC=0
+  env: esp32-c5-tcpsrv          → -DMRPC_ENABLE_ASYNC=1
+两侧其余 build_flags 完全一致（同一 WiFi 凭据、同一 TCP 端口 7788）。
+=> RAM / Flash 差值 = 异步 job 池的纯成本，不含 WiFi / TCP / Arduino 框架因素。
+
+【硬件】
+ESP32-C5-DevKitC-1，RISC-V 单核 @240 MHz
+RAM 327680 B (320 KB)，Flash 1310720 B (1.25 MB)
+烧录端口 COM6，WiFi ssid=ChenQianGuan_5G，TCP 端口 7788
+
+--------------------------------------------------------------------------------
+【编译期资源对比】
+--------------------------------------------------------------------------------
+
+env: esp32-c5-tcpsrv-noasync   (MRPC_ENABLE_ASYNC=0)
+  RAM:   [==        ]  15.5% (used 50848 bytes from 327680 bytes)
+  Flash: [========  ]  83.7% (used 1097533 bytes from 1310720 bytes)
+  [SUCCESS] Took 86.11 seconds
+
+env: esp32-c5-tcpsrv           (MRPC_ENABLE_ASYNC=1)
+  RAM:   [==        ]  16.2% (used 53120 bytes from 327680 bytes)
+  Flash: [========  ]  83.9% (used 1099905 bytes from 1310720 bytes)
+  [SUCCESS] Took 98.19 seconds
+
+差值（异步的净增）:
+  RAM:   53120 - 50848   = +2272 B
+  Flash: 1099905 - 1097533 = +2372 B
+
+--------------------------------------------------------------------------------
+【运行时结构体布局（C5 32 位，串口 print_layout() 实测）】
+--------------------------------------------------------------------------------
+
+宏开 MRPC_ENABLE_ASYNC=1:
+  [结构体布局 @ C5 32-bit / 240 MHz]
+    MRPC_ENABLE_ASYNC=1  workers=4  mq=8  inflight/端点=2  tx_depth=2
+    sizeof(endpoint)=1060  sizeof(async)=564  offsetof(async)=496
+    sizeof(mq_item)=280  sizeof(flight_ent)=16
+    门禁 offsetof+sizeof(async)==sizeof(endpoint): PASS
+  核对: 496 + 564 = 1060 = sizeof(endpoint)   ✓
+
+宏关 MRPC_ENABLE_ASYNC=0:
+  [结构体布局 @ C5 32-bit / 240 MHz]
+    MRPC_ENABLE_ASYNC=0  workers=4  mq=8  inflight/端点=2  tx_depth=2
+    sizeof(endpoint)=496  (异步关闭，无 async 块)
+
+--------------------------------------------------------------------------------
+【桌面 64 位对照（同源码，x86-64）】
+--------------------------------------------------------------------------------
+  sizeof(endpoint) 宏开 = 1352 B
+  sizeof(endpoint) 宏关 =  792 B
+  sizeof(async)          =  564 B   (与 32 位一致)
+  sizeof(mq_item)        =  280 B   (与 32 位一致)
+  sizeof(flight_ent)     =   16 B   (与 32 位一致)
+  差值 292 B 全部落在 async 块之前的指针区（每指针 4→8 B）
+  核对: 788 + 564 = 1352 ✓
+
+C5 上比桌面 64 位每个端点省 292 B。
+
+--------------------------------------------------------------------------------
+【内存结构拆解】
+--------------------------------------------------------------------------------
+全局（不随端点数增长）:
+  mrpc_mq_item          280 B × 8 (队列深度 D=8) = 2240 B
+每端点:
+  mrpc_endpoint_async  564 B
+    ├ txq[2][256]      512 B   (发送队列深度 2 × 最大帧 256 B)
+    ├ flights[2]        32 B   (在途表 q=2 × flight_ent 16 B)
+    └ 其余               20 B   (refs / next_token / alive / txq_head 等)
+
+若改成「每端点一个 MQ」，8 条连接会多付 8 × 2240 = 17920 B ≈ 17.5 KB。
+
+--------------------------------------------------------------------------------
+【编译期尺寸门禁】
+--------------------------------------------------------------------------------
+include/minirpc.h:
+  MRPC_STATIC_ASSERT(offsetof(mrpc_endpoint, async) + sizeof(mrpc_endpoint_async)
+                     == sizeof(mrpc_endpoint),
+                     "mrpc_endpoint 的 async 块必须是最后一个成员（尺寸门禁依赖这条）");
+
+C5 32 位实测 PASS。
+
+--------------------------------------------------------------------------------
+【工程注意事项】
+--------------------------------------------------------------------------------
+1. 两个 env 必须在独立 build 目录编译（PLATFORMIO_BUILD_DIR），否则改过
+   platformio.ini 后 SCons 要批量清旧 .o，会触发工具链的删除拦截而挂死。
+2. WiFi 凭据用 MRPC_WIFI_SSID / MRPC_WIFI_PASS 环境变量注入，不提交进仓库。
+3. 宏关时框架侧 mrpc_async_* 全部是桩实现（只存指针 / 返回固定值），
+   业务走同步直发路径，上层移植代码不需要条件编译。
