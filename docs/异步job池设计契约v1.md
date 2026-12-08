@@ -298,7 +298,7 @@ deadline_ms = 入队时刻(t_enqueue) + timeout_ms
 | socket 写 | worker 经端点 tx 队列，单写者 | `tx_busy` 保证同端点同一时刻只有一个写者 |
 
 **跨线程可见性的唯一硬要求**：`worker_done` 必须在 `job->ret` 写完**之后**置位。
-这是整个设计里最容易写错的一处。
+置位顺序颠倒会使回调读到尚未写完的 `job->ret`，回包携带旧数据。
 
 `lock`/`unlock` 传 NULL 时，`spawn_workers` 的实现必须保证同一时刻最多只有一个后台任务在执行
 （串行 worker 池）；若用户的 OSAL 是**多 worker 并行**的，**必须**实现 `lock`/`unlock`。

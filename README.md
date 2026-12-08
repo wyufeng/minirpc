@@ -2,8 +2,8 @@
 
 面向 **MCU 异构多核 / 裸机或 RTOS** 的轻量级 RPC 运行时。
 
-自研的重点不在通信本身，而在 **IDL → 多语言 stub 的生成链** 与 **RPC 运行时**：
-帧格式与编解码交给成熟方案（protobuf 线格式 + [nanopb](https://jpa.kapsi.fi/nanopb/)），
+minirpc 包含 **IDL → 多语言 stub 的生成链** 与 **RPC 运行时**两部分：
+帧格式与编解码采用 protobuf 线格式（[nanopb](https://jpa.kapsi.fi/nanopb/)），
 框架层负责方法分发、请求路由、转发、编码协商、并发执行与零拷贝直投。
 
 - **语言**：C（固件侧）+ Python（上位机侧）
