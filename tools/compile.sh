@@ -68,6 +68,10 @@ echo "-- 编译 test_client_c（客户端方向回归） --"
 gcc $OPT $INC -DMRPC_ASYNC_TICK=1 -o build/test_client_c tests/test_client_c.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
+echo "-- 编译 test_push（服务端推送：方向位 / on_push 回调 / 不误执行本地 impl） --"
+gcc $OPT $INC -o build/test_push tests/test_push.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
 echo "-- 编译 endpoint_diff_harness（C↔Python 端点语义差分） --"
 gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 -o build/endpoint_diff_harness \
     tests/endpoint_diff_harness.c \
@@ -179,6 +183,10 @@ echo "===== test_response_delivery（M-3 回归） ====="
 echo
 echo "===== test_client_c（客户端方向：调用 / req_id 唯一 / 超时 / LAYOUT） ====="
 ./build/test_client_c
+
+echo
+echo "===== 服务端推送回归（方向位 / on_push / 不误执行本地 impl） ====="
+./build/test_push
 
 echo
 echo "===== 并行调用异步化（T1–T15：OSAL 注入 / 状态机 / 背压 / 超时 / 乱序） ====="
@@ -314,6 +322,10 @@ echo
 echo "===== Python 服务端回归测试（双向 RPC：服务端行为契约 / A4） ====="
 "$PYTHON_BIN" tests/test_python_server.py
 
+echo
+echo "===== Python 服务端推送回归测试（方向位 / on_push 回调） ====="
+"$PYTHON_BIN" tests/test_python_push.py
+
 # ---------------------------------------------------------------- ASAN 复跑
 #
 # S-2（溢出下溢）/ S-3（栈写穿）这类内存缺陷，静态断言与普通运行都未必抓得到，
@@ -348,6 +360,12 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
         src/minirpc_link.c
     echo "-- test_client_c (ASAN) --"
     ./build/test_client_c_asan
+
+    gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_push_asan \
+        tests/test_push.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c \
+        src/minirpc_link.c
+    echo "-- test_push (ASAN) --"
+    ./build/test_push_asan
 
     # 异步路径有跨线程共享内存（job 缓冲），越界写必须被 ASAN 抓住
     gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 \

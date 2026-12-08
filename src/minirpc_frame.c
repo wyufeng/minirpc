@@ -36,13 +36,19 @@ MRPC_STATIC_ASSERT((MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE) <= 0xFFFFu,
                    "payload 长度必须装得进帧头的 uint16 长度字段");
 
 /*
- * 编码标志（type 字节 bit7）与帧类型掩码（低 7 位）必须互不重叠。
+ * 帧头的两个标志位（type 字节 bit7 = 编码标志、bit6 = 方向位）
+ * 必须与帧类型掩码（低 6 位）互不重叠。
  *
- * 两者共用 type 字节：一旦重叠，要么 LAYOUT 帧的类型被解析成别的类型，
- * 要么类型标志被吃掉。编译期钉死。
+ * 三者共用 type 字节：一旦重叠，要么 LAYOUT 帧的类型被解析成别的类型，
+ * 要么方向位被吃掉（推送帧会被当成普通单向请求执行本地 impl）。
+ * 编译期钉死。
  */
 MRPC_STATIC_ASSERT((MRPC_FRAME_FLAG_LAYOUT & MRPC_FRAME_TYPE_MASK) == 0u,
                    "编码标志与帧类型掩码不得重叠");
+MRPC_STATIC_ASSERT((MRPC_FRAME_FLAG_PUSH & MRPC_FRAME_TYPE_MASK) == 0u,
+                   "方向位与帧类型掩码不得重叠");
+MRPC_STATIC_ASSERT((MRPC_FRAME_FLAG_PUSH & MRPC_FRAME_FLAG_LAYOUT) == 0u,
+                   "方向位与编码标志不得重叠");
 
 uint16_t mrpc_crc16(const uint8_t *data, size_t length)
 {
@@ -318,9 +324,13 @@ size_t mrpc_frame_build_ex(uint8_t *out, size_t out_cap, uint16_t method_id, uin
     out[MRPC_OFF_MAGIC] = MRPC_MAGIC0;
     out[MRPC_OFF_MAGIC + 1] = MRPC_MAGIC1;
     out[MRPC_OFF_VERSION] = MRPC_VERSION;
-    /* type 低 7 位是帧类型，bit7 是编码标志 */
+    /*
+     * type 字节的位布局：bit7 = 编码标志，bit6 = 方向位，低 6 位 = 帧类型。
+     * 两个标志位用同一个掩码透传（MRPC_FRAME_FLAGS_MASK），
+     * 否则方向位会在组帧时被吃掉 —— 推送帧会退化成普通单向请求。
+     */
     out[MRPC_OFF_TYPE] = (uint8_t)(((uint8_t)type & MRPC_FRAME_TYPE_MASK) |
-                                   (flags & MRPC_FRAME_FLAG_LAYOUT));
+                                   (flags & MRPC_FRAME_FLAGS_MASK));
     wr_u16(out + MRPC_OFF_METHOD_ID, method_id);
     wr_u16(out + MRPC_OFF_REQ_ID, req_id);
     wr_u16(out + MRPC_OFF_LENGTH, payload_len);
@@ -365,7 +375,8 @@ int mrpc_frame_parse_header_ex(const uint8_t *frame, mrpc_msg_type *type, uint16
     }
     if (flags != NULL)
     {
-        *flags = (uint8_t)(frame[MRPC_OFF_TYPE] & MRPC_FRAME_FLAG_LAYOUT);
+        /* 两个标志位（编码 + 方向）整字节透传，调用方按位判断 */
+        *flags = (uint8_t)(frame[MRPC_OFF_TYPE] & MRPC_FRAME_FLAGS_MASK);
     }
     if (method_id != NULL)
     {

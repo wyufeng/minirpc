@@ -38,6 +38,7 @@ from .errors import (
 )
 from .frame import (
     FLAG_LAYOUT,
+    FLAG_PUSH,
     FrameParser,
     MsgType,
     ParseResult,
@@ -101,6 +102,30 @@ class RpcServer:
         self._impls[method_id] = impl
         self._names[method_id] = method_name
 
+    def send_push(self, method_name: str, result: Any = None) -> None:
+        """向客户端推送单向数据（服务端 → 客户端，无响应）。
+
+        与 C 侧 mrpc_send_push() 对称：
+          - 帧类型 ONEWAY + 方向位 FLAG_PUSH（接收端**不会**执行本地实现）
+          - req_id 固定 0（推送没有请求-响应配对）
+          - 载荷语义与响应帧一致：**结果结构体的编码字节**
+            （这里用 codec.pack_ret 编，客户端用 unpack_ret 解）
+
+        result 为 None 时发空载荷（通知型推送）。
+        """
+        method_ids = getattr(self._codec, "method_ids", None) or {}
+        if method_name not in method_ids:
+            raise KeyError(f"codec 的 method_ids 里没有方法: {method_name}")
+        method_id = int(method_ids[method_name])
+
+        payload = b""
+        if result is not None:
+            payload = self._codec.pack_ret(method_name, result)
+
+        self._link.send_frame(
+            build_frame(method_id, 0, MsgType.ONEWAY, payload, flags=FLAG_PUSH)
+        )
+
     def poll(self) -> int:
         """收一帧 → 分发 → 回响应/错误。返回本轮处理的帧数（0 = 无数据）。
 
@@ -158,6 +183,11 @@ class RpcServer:
         msg_type, method_id, req_id, _payload_len, flags = parsed
         method_id = int(method_id)
         req_id = int(req_id)
+
+        # 方向位 = 1：服务端 → 客户端的推送。服务端不执行推送帧的本地实现
+        # （那是对端的单向请求语义，与本端点无关）。
+        if flags & FLAG_PUSH:
+            return
 
         if msg_type == MsgType.RESPONSE or msg_type == MsgType.ERROR:
             # 服务端不处理响应帧（那是客户端方向的职责）

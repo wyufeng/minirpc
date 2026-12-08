@@ -1,0 +1,21 @@
+SPI mode:DIO, clock div:1
+load:0x408556c0,len:0x112c
+load:0x4084bba0,len:0xc60
+load:0x4084e5a0,len:0x30fc
+entry 0x4084bba0
+E (214) psram_mspi: Failed to allocate dummy cacheline for PSRAM memory barrier!
+
+===========================================================
+ minirpc 实测 @ ESP32-C5  (RISC-V 单核 @ 240 MHz)
+ TCP server 模式（适配层自唤醒 + FreeRTOS OSAL）
+===========================================================
+
+[结构体布局 @ C5 32-bit / 240 MHz]
+  MRPC_ENABLE_ASYNC=1  workers=4  mq=8  inflight/端点=2  tx_depth=2
+  sizeof(endpoint)=1060  sizeof(async)=564  offsetof(async)=496
+  sizeof(mq_item)=280  sizeof(flight_ent)=16
+  门禁 offsetof+sizeof(async)==sizeof(endpoint): PASS
+connecting to WiFi ssid=ChenQianGuan_5G ...
+WiFi connected, ip=192.168.199.25
+async pool ready (workers=4, mq=8)
+TCP server listening on port 7788 (ip=192.168.199.25)

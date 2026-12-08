@@ -268,6 +268,30 @@ int mrpc_client_deliver_response(mrpc_endpoint *ep, uint16_t req_id, mrpc_msg_ty
     return 1;
 }
 
+/* ------------------------------------------------------------ 推送投递 */
+
+/*
+ * 把服务端推送帧交给端点的 on_push 回调。
+ *
+ * 返回 1 = 已由 on_push 消费；0 = 该端点没有注册推送回调（或参数非法）。
+ *
+ * 与响应投递的差别：
+ *   - 推送**没有**在途表配对（req_id 恒为 0，不查表）；
+ *   - 回调是 on_push(mrpc_endpoint*, method_id, payload, payload_len)，
+ *     不是 mrpc_call_cb —— 推送没有"状态码"概念，也不会超时。
+ *
+ * payload 指向帧内缓冲，**仅在回调执行期间有效** —— 这里不提前拷贝。
+ */
+int mrpc_client_deliver_push(mrpc_endpoint *ep, uint16_t method_id, const uint8_t *payload,
+                             uint16_t payload_len)
+{
+    if (ep == NULL || ep->on_push == NULL) {
+        return 0;
+    }
+    ep->on_push(ep, method_id, payload, payload_len);
+    return 1;
+}
+
 /* ------------------------------------------------------------ 发起调用 */
 
 /*

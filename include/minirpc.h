@@ -365,6 +365,17 @@ struct mrpc_endpoint {
      */
     mrpc_response_handler on_response;
 
+    /*
+     * 推送接收回调（服务端 → 客户端）：为 NULL 表示不接收推送帧。
+     *
+     * 收到推送帧时框架**不会**执行任何本地实现（这与普通 ONEWAY 请求相反），
+     * 只是把载荷原样交给本回调。
+     *
+     * 载荷语义与响应帧一致（结果结构体的编码字节），
+     * 可用 mrpc_client_decode_ret() 解码成结构体。
+     */
+    mrpc_push_handler on_push;
+
     /* ------------------------------------------------------------ 客户端方向 */
 
     /*
@@ -769,6 +780,28 @@ int mrpc_send_response(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id,
 
 /* 构造并发送一个错误响应帧 */
 int mrpc_send_error(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id, int code);
+
+/*
+ * 构造并发送一个**推送帧**（服务端 → 客户端的单向数据）。
+ *
+ * 这是「服务端主动推数据给客户端」的 API。与 mrpc_send_response 的区别：
+ *   - 方向相反：帧带 MRPC_FRAME_FLAG_PUSH 方向位，接收端**不会**执行本地 impl；
+ *   - 不需要 req_id 配对：req_id 固定为 0（推送没有对应的请求）；
+ *   - 没有响应：发出去就结束，对端不会回任何东西。
+ *
+ * method_id 指向「被推送的那个方法」，payload 的语义与响应帧一致 ——
+ * **结果结构体的编码字节**：
+ *   - 服务端用方法表的 encode 编（与 mrpc_send_response 同一套编码规则，
+ *     含 LAYOUT 直投）；
+ *   - 客户端用 codec 的 decode_ret 解。
+ * 这样服务端与客户端的编解码天然对称，不需要新增任何编解码接口。
+ *
+ * result 为 NULL 或 m 为 NULL 时发空载荷（用于「只通知、不带数据」的场景）。
+ *
+ * 返回 MRPC_OK 表示已交给发送通道；其余为错误码。
+ */
+int mrpc_send_push(mrpc_endpoint *ep, uint16_t method_id, const void *result,
+                   const mrpc_method_entry *m);
 
 #ifdef __cplusplus
 }

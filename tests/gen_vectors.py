@@ -25,7 +25,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
 
-from minirpc.frame import FLAG_LAYOUT, MsgType, build_frame  # noqa: E402
+from minirpc.frame import FLAG_LAYOUT, FLAG_PUSH, MsgType, build_frame  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VECTORS_PATH = os.path.join(HERE, "vectors.json")
@@ -79,6 +79,14 @@ def make_vectors() -> dict:
     # LAYOUT 编码标志：payload 是结构体内存镜像，type 的 bit7 置位
     add("layout_request", 1, 1, MsgType.REQUEST, b"\x01\x02\x03\x04", flags=FLAG_LAYOUT)
     add("layout_response", 1, 1, MsgType.RESPONSE, b"\xde\xad\xbe\xef", flags=FLAG_LAYOUT)
+
+    # PUSH 方向位：服务端 → 客户端的推送帧，type 的 bit6 置位
+    # （req_id 恒为 0：推送没有请求-响应配对）
+    add("push_empty", 1, 0, MsgType.ONEWAY, b"", flags=FLAG_PUSH)
+    add("push_with_payload", 2, 0, MsgType.ONEWAY, b"\xca\xfe\xba\xbe", flags=FLAG_PUSH)
+    # 两个标志位同时置位（方向位 + 编码标志）
+    add("push_layout", 3, 0, MsgType.ONEWAY, b"\x01\x02\x03\x04",
+        flags=FLAG_PUSH | FLAG_LAYOUT)
 
     # 握手帧：协商能力位与布局哈希
     add("handshake", 0, 0, MsgType.HANDSHAKE, bytes([0x01, 0x01, 0xAB, 0xCD, 0x12, 0x34]))

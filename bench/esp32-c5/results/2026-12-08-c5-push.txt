@@ -1,0 +1,52 @@
+=== ESP32-C5 serial log (COM6, 115200, reset_capture.py) ===
+ESP-ROM:esp32c5-eco3-20250704
+Build:Jul  4 2025
+rst:0x15 (USB_UART_HPSYS),boot:0x18 (SPI_FAST_FLASH_BOOT)
+SPI mode:DIO, clock div:1
+load:0x408556c0,len:0x112c
+load:0x4084bba0,len:0xc60
+load:0x4084e5a0,len:0x30fc
+entry 0x4084bba0
+E (214) psram_mspi: Failed to allocate dummy cacheline for PSRAM memory barrier!
+
+===========================================================
+ minirpc 实测 @ ESP32-C5  (RISC-V 单核 @ 240 MHz)
+ TCP server 模式（适配层自唤醒 + FreeRTOS OSAL）
+===========================================================
+
+[结构体布局 @ C5 32-bit / 240 MHz]
+  MRPC_ENABLE_ASYNC=1  workers=4  mq=8  inflight/端点=2  tx_depth=2
+  sizeof(endpoint)=1064  sizeof(async)=564  offsetof(async)=500
+  sizeof(mq_item)=280  sizeof(flight_ent)=16
+  门禁 offsetof+sizeof(async)==sizeof(endpoint): PASS
+connecting to WiFi ssid=ChenQianGuan_5G ...
+WiFi connected, ip=192.168.199.25
+async pool ready (workers=4, mq=8)
+TCP server listening on port 7788 (ip=192.168.199.25)
+
+
+=== push_client.py --host 192.168.199.25 --port 7788 --seconds 15 (exit 0) ===
+[push] 已连接 192.168.199.25:7788，监听 15s
+[push] 收到推送 #1: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #2: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #3: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #4: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #5: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #6: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 收到推送 #7: method_id=1 req_id=0 flags=0x40 payload=0881809406121065737033322d63352d6d696e697270631d00002a42 | model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[push] 结束：收到 7 帧，异常 0 帧
+[push] 通过：推送方向位、req_id=0、载荷解码全部正确
+
+=== bidirectional_check.py --host 192.168.199.25 --port 7788 --seconds 12 (exit 0) ===
+[both] 已连接 192.168.199.25:7788
+[both] REQUEST Device.getInfo 响应: model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 收到推送: method=Device.getInfo payload=0881809406121065737033322d63352d6d696e697270631d00002a42
+[both] 推送期间再次 REQUEST Device.getInfo 响应: model=0xC50001 name='esp32-c5-minirpc' temp=42.5
+[both] 结束：收到推送 7 帧，异常 0 项
+[both] 通过：双向链路正常，推送帧不干扰请求响应配对

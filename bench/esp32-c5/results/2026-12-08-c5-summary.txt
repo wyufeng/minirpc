@@ -1,0 +1,22 @@
+ESP32-C5 上板验证汇总 — 全局单 tick + 阻塞 recv 架构（2026-12-08）
+============================================================
+固件：bench/esp32-c5，env=esp32-c5-tcpsrv（MRPC_ENABLE_ASYNC=1, MRPC_ASYNC_TICK=1）
+提交：0a32f1c（框架统一 tick_all + 端点注册表）/ b6997de（阻塞 recv）/ 98449bc（删 poll）
+编译：全新 build 目录 upboard-v2，94.23s SUCCESS
+      RAM 16.2% / Flash 84.0%（1100887 B）
+烧录：COM6，esptool 校验通过，18.39s，Hard reset
+WiFi：ChenQianGuan_5G，C5 IP=192.168.199.25:7788
+布局门禁：sizeof(endpoint)=1060 = offsetof(async)=496 + sizeof(async)=564 → PASS
+
+[启动] 新架构启动正常：async pool ready(4w/8q)，TCP server listening
+[踩坑] 首次用被删钩子破坏的 build 目录编译 → 空 SSID → WiFi 连不上；
+       换新目录 upboard-v2 重编，ELF 内确认 SSID/密码各 1 处后正常。
+[并发压测] 全套 4 用例全 [ok]，0 FAIL：
+  C1 连通        getInfo 3ms，DeviceInfo 可解码
+  C2 唤醒及时性  300ms 慢方法 304ms 回包 ≤ 450ms 预算 → 全局单 tick 下异步唤醒及时
+  C3 单连接8路   8/8 返回，payload 不串，墙钟 324ms（≈单方法，真并发）
+  C4 多连接      4×10=40/40，墙钟 2352ms
+[断连验证] 20 轮 RST 强关（conn 阻塞 recv 被强制唤醒）后服务仍存活，正常请求回 40 字节
+           → 阻塞 recv + shutdown 唤醒在异常断连下不卡死、不泄漏槽位
+[结论] 删除 poll 后的新架构（on_frame 数据路径 + mrpc_tick_all 统一时间驱动 + 纯阻塞 recv）
+       真机功能、并发、唤醒及时性、异常断连全部通过。历史 12-07 实测数字可正式被本轮取代。

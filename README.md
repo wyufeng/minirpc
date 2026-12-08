@@ -251,6 +251,93 @@ free(cn);
 
 ---
 
+## 服务端推送（server → client）
+
+服务端可以**主动**给某个已连接的客户端推数据，不需要客户端先发起请求。
+
+### 帧形态与方向位
+
+推送复用 `ONEWAY` 帧类型，但用 type 字节的 **bit6** 做方向位：
+
+| type 字节 | 语义 | 接收端行为 |
+|---|---|---|
+| `bit6 = 0` | 客户端 → 服务端的单向请求（历史行为） | 查方法表、解码参数、**执行本地 impl**，不回响应 |
+| `bit6 = 1` | 服务端 → 客户端的**推送帧** | **不执行任何本地 impl**，只把载荷交给 `on_push` 回调 |
+
+方向位是必需的：ONEWAY 原本只有一种语义，没有方向位时客户端无法区分
+「服务端推来的数据」与「客户端发出去的单向请求」，
+于是会在客户端上跑起根本不该跑的实现。
+
+帧头仍是 12 字节，`type` 字节的位布局变为：
+
+```
+bit7   MRPC_FRAME_FLAG_LAYOUT   编码标志（WIRE 线格式 / LAYOUT 内存镜像）
+bit6   MRPC_FRAME_FLAG_PUSH     方向位（服务端 → 客户端推送）
+bit0-5 帧类型（MRPC_FRAME_TYPE_MASK = 0x3F）
+```
+
+推送帧的 `req_id` **恒为 0**（推送没有请求-响应配对），
+载荷语义与响应帧一致：**结果结构体的编码字节**。
+
+### C 侧
+
+```c
+/* 发送：服务端 → 客户端 */
+mrpc_method_entry m = *mrpc_method_find(MID_NOTIFY);
+test_msg r = { .value = 42 };
+mrpc_send_push(&ep, MID_NOTIFY, &r, &m);
+/* result / m 传 NULL → 发空载荷的通知 */
+
+/* 接收：注册回调（端点级，与 on_response 并列） */
+static void on_push(mrpc_endpoint *ep, uint16_t method_id,
+                    const uint8_t *payload, uint16_t payload_len)
+{
+    test_msg v;
+    /* 载荷语义与响应帧一致，用 decode_ret 解 */
+    if (mrpc_client_decode_ret(ep, method_id, payload, payload_len,
+                               &v, sizeof(v)) == MRPC_OK) {
+        printf("push: %u\n", (unsigned)v.value);
+    }
+}
+ep.on_push = on_push;
+```
+
+| API | 说明 |
+|---|---|
+| `int mrpc_send_push(mrpc_endpoint *ep, uint16_t method_id, const void *result, const mrpc_method_entry *m)` | 发一帧推送。`result`/`m` 为 NULL 时发空载荷 |
+| `void (*mrpc_push_handler)(mrpc_endpoint*, uint16_t method_id, const uint8_t *payload, uint16_t payload_len)` | 端点级推送回调，挂在 `ep.on_push` |
+
+要点：
+- 推送帧**固定走 WIRE**（用方法表的 `encode` 编），不参与 LAYOUT 协商 ——
+  客户端的 `decode_ret` 只处理线格式，带 LAYOUT 标志会被误解。
+- 载荷指针**仅在回调执行期间有效**，需要保留请自行拷贝。
+- 发送走与响应同一个入口（`mrpc_async_tx_send`）：异步开启时进端点发送队列，
+  保证同一端点单写者、整帧有序、不会与响应字节交织。
+- 端点**没注册** `on_push` 时，推送帧被安静丢弃（不崩、不误执行）。
+
+### Python 侧
+
+```python
+# 接收：客户端
+def on_push(name: str, data: bytes) -> None:
+    print("push:", name, codec.unpack_ret(name, data))
+
+client = RpcClient(link, codec, on_push=on_push)
+
+# 发送：服务端
+server.send_push("Device.notify", result={"battery": 88})
+# result 为 None → 发空载荷的通知
+
+# 客户端空闲时也要能收推送：
+client.poll(timeout=0.05)
+```
+
+`RpcClient.poll()` 是推送的**主动排空入口**——推送不需要客户端发起请求，
+若没有 poll，推送帧会滞留在解析器缓冲里直到下一次 `call()` 才被处理。
+推送帧的 `req_id` 恒为 0，因此**不会**被误当成滞留响应归档。
+
+---
+
 ## 资源占用（ESP32-C5 实测）
 
 实测工程在 [`bench/esp32-c5/`](bench/esp32-c5/)。下面的数字来自**同一份源码的两个编译 env**，

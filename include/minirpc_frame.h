@@ -64,11 +64,36 @@ typedef enum {
 } mrpc_msg_type;
 
 /*
- * type 字节的 bit7 用作编码标志，区分 payload 是 WIRE 线格式还是 LAYOUT 内存镜像。
+ * type 字节的位布局：
+ *
+ *   bit7   MRPC_FRAME_FLAG_LAYOUT   编码标志：payload 是 WIRE 线格式还是 LAYOUT 内存镜像
+ *   bit6   MRPC_FRAME_FLAG_PUSH     方向位：1 = 服务端 → 客户端的推送帧
+ *   bit0-5                           帧类型（见 mrpc_msg_type）
+ *
  * 借用 type 的空闲位，帧头保持 12 字节不变。
+ *
+ * 方向位为什么必须存在
+ * --------------------
+ * ONEWAY 帧原本只有一种语义：「客户端 → 服务端的单向请求」，
+ * 接收端会查方法表、解码参数、**执行本地实现**。
+ * 服务端要主动给客户端推数据时，如果也用 ONEWAY 且不带方向位，
+ * 客户端会把它当成「客户端发来的单向请求」去执行本地 impl —— 语义完全错位。
+ *
+ * 因此 bit6 用来消歧：
+ *   bit6 = 0  → 客户端 → 服务端的单向请求（历史行为，一字未改）
+ *   bit6 = 1  → 服务端 → 客户端的推送帧（接收端**不执行**任何本地 impl）
+ *
+ * 推送帧的 payload 语义与响应帧一致：**结果结构体的编码字节**
+ * （服务端用方法表的 encode 编，客户端用 client codec 的 decode_ret 解）。
  */
 #define MRPC_FRAME_FLAG_LAYOUT 0x80u
-#define MRPC_FRAME_TYPE_MASK 0x7Fu
+#define MRPC_FRAME_FLAG_PUSH 0x40u
+
+/* 帧头里两个标志位的合集（组帧/解帧时按这个掩码透传） */
+#define MRPC_FRAME_FLAGS_MASK (MRPC_FRAME_FLAG_LAYOUT | MRPC_FRAME_FLAG_PUSH)
+
+/* 帧类型占 type 字节的低 6 位 */
+#define MRPC_FRAME_TYPE_MASK 0x3Fu
 
 /* 帧头字段的字节偏移 */
 #define MRPC_OFF_MAGIC 0u

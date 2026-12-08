@@ -49,6 +49,8 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 
 from minirpc.frame import (  # noqa: E402
     FLAG_LAYOUT,
+    FLAG_PUSH,
+    FLAGS_MASK,
     FRAME_HEADER_SIZE,
     MAGIC0,
     MAGIC1,
@@ -253,21 +255,52 @@ def test_m17_error_code_payload():
 
 
 def _parse_c_defines(path: str) -> Dict[str, int]:
-    """从 C 头文件里取出 #define 的整数值。"""
+    """从 C 头文件里取出 #define 的整数值。
+
+    支持两种写法：
+      - 直接的数值字面量：#define MRPC_FRAME_TYPE_MASK 0x3Fu
+      - 由其它 MRPC_ 常量或位或组成的表达式：
+        #define MRPC_FRAME_FLAGS_MASK (MRPC_FRAME_FLAG_LAYOUT | MRPC_FRAME_FLAG_PUSH)
+    """
     out: Dict[str, int] = {}
-    pattern = re.compile(r"^\s*#define\s+(MRPC_[A-Za-z0-9_]+)\s+([0-9A-Fa-fxXuUlL]+)\s*$")
+    literal = re.compile(r"^\s*#define\s+(MRPC_[A-Za-z0-9_]+)\s+([0-9A-Fa-fxXuUlL]+)\s*$")
+    expr = re.compile(
+        r"^\s*#define\s+(MRPC_[A-Za-z0-9_]+)\s+\(([A-Za-z0-9_ |&]+)\)\s*$"
+    )
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
-            m = pattern.match(line)
-            if not m:
+            m = literal.match(line)
+            if m:
+                name, raw = m.group(1), m.group(2)
+                raw = raw.rstrip("uUlL")
+                try:
+                    out[name] = int(raw, 0)
+                except ValueError:
+                    continue
                 continue
-            name, raw = m.group(1), m.group(2)
-            raw = raw.rstrip("uUlL")
-            try:
-                out[name] = int(raw, 0)
-            except ValueError:
-                continue
+
+            m = expr.match(line)
+            if m:
+                name, body = m.group(1), m.group(2)
+                try:
+                    out[name] = _eval_c_expr(body, out)
+                except (KeyError, ValueError):
+                    continue
     return out
+
+
+def _eval_c_expr(body: str, known: Dict[str, int]) -> int:
+    """求值只含「常量名 | & 数字」的 C 表达式。"""
+    value = 0
+    for term in body.split("|"):
+        term = term.strip()
+        if not term:
+            continue
+        if term in known:
+            value |= known[term]
+            continue
+        value |= int(term.rstrip("uUlL"), 0)
+    return value
 
 
 def test_cross_language_constants():
@@ -292,7 +325,9 @@ def test_cross_language_constants():
         ("MRPC_OFF_LENGTH", OFF_LENGTH),
         ("MRPC_OFF_HDR_CRC", OFF_HDR_CRC),
         ("MRPC_FRAME_FLAG_LAYOUT", FLAG_LAYOUT),
+        ("MRPC_FRAME_FLAG_PUSH", FLAG_PUSH),
         ("MRPC_FRAME_TYPE_MASK", TYPE_MASK),
+        ("MRPC_FRAME_FLAGS_MASK", FLAGS_MASK),
     ]
     for name, py_value in expect:
         if name not in c_defs:

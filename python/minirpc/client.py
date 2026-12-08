@@ -16,12 +16,23 @@ from __future__ import annotations
 import time
 from typing import Any, Callable, Dict, Optional
 
-from .frame import FrameParser, MsgType, ParseResult, build_frame, frame_payload, parse_header
+from .frame import (
+    FLAG_PUSH,
+    FrameParser,
+    MsgType,
+    ParseResult,
+    build_frame,
+    frame_payload,
+    parse_header,
+)
 from .codec import ServiceCodec
 
 # 归档区上限：已到达但暂时没有对应等待者的响应帧最多留这么多个。
 # 超出后丢弃最旧的（字典按插入有序），避免长时间运行后无限增长。
 _MAX_STASH = 64
+
+# 推送回调签名：(方法名, 载荷字节) -> None
+PushHandler = Callable[[str, bytes], None]
 
 
 class RpcTimeout(Exception):
@@ -69,11 +80,16 @@ class RpcClient:
         link: Link,
         codec: ServiceCodec,
         method_ids: Optional[Dict[str, int]] = None,
+        on_push: Optional[PushHandler] = None,
     ):
         """
         link      传输层实现
         codec     服务编解码适配器（方法号 + 参数打包 + 返回值解包）
         method_ids 方法名 → 方法 ID 覆盖表；不给则用 codec 提供的
+        on_push   服务端推送的接收回调：(方法名, 载荷字节) -> None。
+                  载荷语义与响应帧一致（结果结构体的编码字节），
+                  需要结构体请自己调 codec.unpack_ret。
+                  None 表示不接收推送（收到的推送帧会被丢弃）。
         """
         self._link = link
         self._codec = codec
@@ -83,11 +99,35 @@ class RpcClient:
         if method_ids:
             base.update(method_ids)
         self._method_ids = base
+        # 方法号 → 方法名（推送帧只带方法号，回调里要给方法名）
+        self._names: Dict[int, str] = {int(v): k for k, v in base.items()}
+        self._on_push = on_push
         self._pending: Dict[int, float] = {}  # req_id -> 发出时刻
         # 已到达但当前没有等待者的响应帧，按 req_id 归档（M-1/M-3）。
         # 早期版本把不匹配的帧直接丢弃，滞留帧因此挤占响应位：
         # 要么本次请求超时，要么把上一次请求的响应当成本次结果。
         self._stash: Dict[int, bytes] = {}
+
+    # ------------------------------------------------------------ 推送接收
+
+    def set_push_handler(self, handler: Optional[PushHandler]) -> None:
+        """设置/清除推送接收回调。"""
+        self._on_push = handler
+
+    def _dispatch_push(self, method_id: int, frame: bytes) -> None:
+        """把推送帧交给回调。
+
+        推送帧的 req_id 恒为 0，不参与响应配对 —— 必须**在归档之前**拦截，
+        否则会被当成"某个 req_id 的滞留响应"存进 _stash，
+        挤占响应位且永远不会被消费。
+        """
+        if self._on_push is None:
+            return
+        name = self._names.get(int(method_id))
+        if name is None:
+            # 未知方法号：没有方法名可给回调，直接丢弃
+            return
+        self._on_push(name, frame_payload(frame))
 
     # ------------------------------------------------------------ 内部
 
@@ -157,6 +197,7 @@ class RpcClient:
     def _handle_frame(self, frame: bytes, req_id: int) -> Optional[bytes]:
         """处理一帧响应。
 
+        推送帧（方向位为 1）→ 派发给 on_push 回调，**不参与响应配对**。
         req_id 匹配 → 返回载荷；错误帧则抛 RpcError。
         req_id 不匹配 → **归档**（不丢弃），返回 None 表示「本次还没等到」。
 
@@ -167,7 +208,14 @@ class RpcClient:
         parsed = parse_header(frame)
         if parsed is None:
             return None
-        msg_type, _method_id, rid, _payload_len, _flags = parsed
+        msg_type, method_id, rid, _payload_len, flags = parsed
+
+        # 方向位 = 1：服务端 → 客户端的推送。必须在归档之前拦截，
+        # 否则 req_id=0 的推送帧会被存进 _stash 永远不被消费。
+        if flags & FLAG_PUSH:
+            self._dispatch_push(int(method_id), frame)
+            return None
+
         if rid != req_id:
             self._stash[rid] = frame
             while len(self._stash) > _MAX_STASH:
@@ -233,3 +281,31 @@ class RpcClient:
         mid = self._method_id(method)
         payload = self._pack_args(method, args) if args else b""
         self._link.send_frame(build_frame(mid, 0, MsgType.ONEWAY, payload))
+
+    def poll(self, timeout: float = 0.05) -> int:
+        """收一帧 → 处理（派发推送 / 归档滞留响应）。返回处理的帧数。
+
+        推送是**服务端主动发起**的，不需要客户端发起请求。
+        因此客户端必须有一个主动排空的入口 —— 否则在没有正在进行的
+        call() 时，推送帧会一直滞留在解析器缓冲里，直到下一次调用才被处理。
+        """
+        count = 0
+
+        # 1) 先排空解析器缓冲
+        while True:
+            result, frame = self._parser.feed(b"")
+            if result != ParseResult.OK or frame is None:
+                break
+            self._handle_frame(frame, req_id=-1)
+            count += 1
+
+        # 2) 再取新数据
+        data = self._link.recv_frame(timeout=timeout)
+        if data:
+            result, frame = self._parser.feed(data)
+            while result == ParseResult.OK and frame is not None:
+                self._handle_frame(frame, req_id=-1)
+                count += 1
+                result, frame = self._parser.feed(b"")
+
+        return count

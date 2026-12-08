@@ -80,6 +80,24 @@ typedef struct {
 /* 完成回调 */
 typedef void (*mrpc_call_cb)(const mrpc_call_result *r);
 
+/* ------------------------------------------------------------ 推送回调 */
+
+/*
+ * 服务端推送（server → client）的接收回调。
+ *
+ * 推送帧是**服务端主动发起**的单向数据：没有对应的请求，也没有 req_id 配对。
+ * 接收端**不会**执行任何本地实现（与普通 ONEWAY 请求相反 ——
+ * 那个方向位为 0，接收端会查方法表并执行本地 impl）。
+ *
+ * payload 的语义与响应帧一致：**结果结构体的编码字节**
+ * （服务端用方法表的 encode 编，客户端用 codec 的 decode_ret 解）。
+ * 客户端可用 mrpc_client_decode_ret() 解码成结构体。
+ *
+ * payload 指向帧内缓冲，**仅在回调执行期间有效**，需要保留请自行拷贝。
+ */
+typedef void (*mrpc_push_handler)(mrpc_endpoint *ep, uint16_t method_id, const uint8_t *payload,
+                                  uint16_t payload_len);
+
 /* ------------------------------------------------------------ 在途表 */
 
 /*
@@ -198,6 +216,18 @@ int mrpc_client_inflight_take(mrpc_endpoint *ep, uint16_t req_id, mrpc_inflight_
  */
 int mrpc_client_deliver_response(mrpc_endpoint *ep, uint16_t req_id, mrpc_msg_type type,
                                   const uint8_t *payload, uint16_t payload_len);
+
+/*
+ * 把一个**推送帧**（服务端 → 客户端）交给端点上的推送回调。
+ *
+ * 与 mrpc_client_deliver_response 的区别：
+ *   - 推送帧没有 req_id 配对，不查在途表；
+ *   - 推送帧绝不触发本地 impl（那是普通 ONEWAY 请求的语义）。
+ *
+ * 返回 1 = 已投递给推送回调；0 = 端点没有设置推送回调（帧被丢弃）。
+ */
+int mrpc_client_deliver_push(mrpc_endpoint *ep, uint16_t method_id, const uint8_t *payload,
+                              uint16_t payload_len);
 
 /* 该 req_id 是否在客户端在途表里（req_id 分配器必须避开它） */
 int mrpc_client_req_id_in_use(const mrpc_endpoint *ep, uint16_t req_id);

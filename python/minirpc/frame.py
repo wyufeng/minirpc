@@ -41,10 +41,17 @@ class MsgType(IntEnum):
     HANDSHAKE = 4
 
 
-# type 字节的 bit7 用作编码标志，区分 WIRE 线格式与 LAYOUT 内存镜像。
-# 借用 type 的空闲位，帧头保持 12 字节不变。
+# type 字节的高位用作标志位（借用 type 的空闲位，帧头保持 12 字节不变）：
+#   bit7 = FLAG_LAYOUT：编码标志，payload 是 WIRE 线格式还是 LAYOUT 内存镜像
+#   bit6 = FLAG_PUSH  ：方向位，服务端 → 客户端的单向推送
+#
+# 方向位存在的理由：ONEWAY 原本只有「客户端 → 服务端」一种语义，
+# 接收端会查方法表并执行本地实现。服务端推送若不带方向位，
+# 客户端会误当成"要执行的单向请求"，在客户端上跑起不该跑的实现。
+TYPE_MASK = 0x3F
 FLAG_LAYOUT = 0x80
-TYPE_MASK = 0x7F
+FLAG_PUSH = 0x40
+FLAGS_MASK = FLAG_LAYOUT | FLAG_PUSH
 
 
 # 帧头字段偏移
@@ -86,7 +93,8 @@ def build_frame(
 ) -> bytes:
     """组帧：把 method_id / req_id / type / payload 打成一条完整帧。
 
-    flags 里的 FLAG_LAYOUT 表示 payload 是结构体内存镜像而非线格式。
+    flags 里的 FLAG_LAYOUT 表示 payload 是结构体内存镜像而非线格式；
+    FLAG_PUSH 表示这是服务端 → 客户端的推送帧（方向位）。
     """
     if len(payload) > MAX_FRAME_SIZE - FRAME_HEADER_SIZE:
         raise ValueError(
@@ -97,8 +105,8 @@ def build_frame(
     header[OFF_MAGIC] = MAGIC0
     header[OFF_MAGIC + 1] = MAGIC1
     header[OFF_VERSION] = VERSION
-    # type 低 7 位是帧类型，bit7 是编码标志
-    header[OFF_TYPE] = (int(msg_type) & TYPE_MASK) | (flags & FLAG_LAYOUT)
+    # type 低 6 位是帧类型，高 2 位是标志位（编码标志 + 方向位）
+    header[OFF_TYPE] = (int(msg_type) & TYPE_MASK) | (flags & FLAGS_MASK)
     struct.pack_into("<H", header, OFF_METHOD_ID, method_id)
     struct.pack_into("<H", header, OFF_REQ_ID, req_id)
     struct.pack_into("<H", header, OFF_LENGTH, len(payload))
@@ -123,7 +131,7 @@ def parse_header(
 
     raw_type = frame[OFF_TYPE]
     msg_type = raw_type & TYPE_MASK
-    flags = raw_type & FLAG_LAYOUT
+    flags = raw_type & FLAGS_MASK
     method_id = struct.unpack_from("<H", frame, OFF_METHOD_ID)[0]
     req_id = struct.unpack_from("<H", frame, OFF_REQ_ID)[0]
     payload_len = struct.unpack_from("<H", frame, OFF_LENGTH)[0]

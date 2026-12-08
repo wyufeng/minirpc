@@ -611,6 +611,51 @@ int mrpc_send_response(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id, c
     return mrpc_async_tx_send(ep, frame, (uint16_t)n);
 }
 
+/*
+ * 服务端 → 客户端的单向推送（无响应）。
+ *
+ * 帧形态：type = MRPC_MSG_ONEWAY，且带方向位 MRPC_FRAME_FLAG_PUSH。
+ * 接收端看到方向位就**不会**执行任何本地实现，只把载荷交给 on_push 回调。
+ *
+ * 载荷语义与响应帧一致：**结果结构体的编码字节**。
+ *   服务端用方法表的 encode 编（客户端用 codec 的 decode_ret 解），
+ *   即"服务端编码器 ↔ 客户端解码器"这一对刚好对称。
+ *
+ * 编码固定用 WIRE：
+ *   LAYOUT 直投的解码路径（客户端的 decode_ret）目前只处理 WIRE 语义，
+ *   推送帧若带 LAYOUT 标志会被按线格式误解。因此这里**不**参与编码协商，
+ *   一律走 m->encode，跨架构也安全。
+ *
+ * req_id 固定 0：推送没有请求-响应配对，0 表示"无请求"。
+ *
+ * result / m 为 NULL 时发空载荷（通知型推送）。
+ */
+int mrpc_send_push(mrpc_endpoint *ep, uint16_t method_id, const void *result,
+                   const mrpc_method_entry *m)
+{
+    uint8_t payload[MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE];
+    uint16_t payload_len = 0;
+
+    if (ep == NULL || ep->ops == NULL || ep->ops->send_frame == NULL) {
+        return MRPC_ERR_DISPATCH;
+    }
+
+    if (m != NULL && result != NULL && m->encode != NULL) {
+        if (m->encode(result, payload, (uint16_t)sizeof(payload), &payload_len) != 0) {
+            return MRPC_ERR_ENCODE;
+        }
+    }
+
+    uint8_t frame[MRPC_MAX_FRAME_SIZE];
+    size_t n = mrpc_frame_build_ex(frame, sizeof(frame), method_id, 0, MRPC_MSG_ONEWAY,
+                                   MRPC_FRAME_FLAG_PUSH, payload, payload_len);
+    if (n == 0) {
+        return MRPC_ERR_ENCODE;
+    }
+    /* 与响应同一条发送入口：异步开启时进端点发送队列，保证整帧有序、不交织 */
+    return mrpc_async_tx_send(ep, frame, (uint16_t)n);
+}
+
 int mrpc_send_error(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id, int code)
 {
     uint8_t payload[2];
@@ -820,6 +865,23 @@ int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_fr
         return mrpc_dispatch_request(ep, fwd, method_id, req_id, flags, payload, payload_len);
 
     case MRPC_MSG_ONEWAY: {
+        /*
+         * 方向位消歧：
+         *   bit6 = 0 → 客户端 → 服务端的单向请求：查方法表并执行本地 impl，不回响应。
+         *   bit6 = 1 → 服务端 → 客户端的推送：**绝不执行本地 impl**，
+         *               只把载荷原样交给 on_push 回调。
+         *
+         * 没有方向位时，服务端推送会被客户端误当成"要执行的单向请求"，
+         * 从而在客户端上跑起不该跑的实现 —— 这是这个方向位存在的全部理由。
+         */
+        if ((flags & MRPC_FRAME_FLAG_PUSH) != 0u) {
+            /*
+             * 投递结果（1 = 已被 on_push 消费）不是错误码，
+             * 分发层对外只报 MRPC_OK / 错误码，所以这里统一回 MRPC_OK。
+             */
+            (void)mrpc_client_deliver_push(ep, method_id, payload, payload_len);
+            return MRPC_OK;
+        }
         /* 单向通知：执行但不回响应 */
         const mrpc_method_entry *m = mrpc_method_find(method_id);
         if (m == NULL) {

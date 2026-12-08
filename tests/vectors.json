@@ -272,6 +272,33 @@
       "frame_hex": "a55a0181010001000400be1edeadbeef"
     },
     {
+      "name": "push_empty",
+      "method_id": 1,
+      "req_id": 0,
+      "type": 2,
+      "flags": 64,
+      "payload_hex": "",
+      "frame_hex": "a55a0142010000000000590a"
+    },
+    {
+      "name": "push_with_payload",
+      "method_id": 2,
+      "req_id": 0,
+      "type": 2,
+      "flags": 64,
+      "payload_hex": "cafebabe",
+      "frame_hex": "a55a01420200000004007d08cafebabe"
+    },
+    {
+      "name": "push_layout",
+      "method_id": 3,
+      "req_id": 0,
+      "type": 2,
+      "flags": 192,
+      "payload_hex": "01020304",
+      "frame_hex": "a55a01c203000000040024e601020304"
+    },
+    {
       "name": "handshake",
       "method_id": 0,
       "req_id": 0,

@@ -55,6 +55,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 
 from minirpc.frame import (  # noqa: E402
     FLAG_LAYOUT,
+    FLAG_PUSH,
     FRAME_HEADER_SIZE,
     MAX_FRAME_SIZE,
     MsgType,
@@ -91,7 +92,11 @@ def random_frame(rnd: random.Random, max_payload: int = MAX_FRAME_SIZE - FRAME_H
     """随机造一帧合法帧（帧头 CRC 由 build_frame 计算）。"""
     payload_len = rnd.randrange(0, max_payload + 1)
     payload = bytes(rnd.randrange(256) for _ in range(payload_len))
-    flags = FLAG_LAYOUT if rnd.random() < 0.2 else 0
+    flags = 0
+    if rnd.random() < 0.2:
+        flags |= FLAG_LAYOUT
+    if rnd.random() < 0.2:
+        flags |= FLAG_PUSH
     return build_frame(
         method_id=rnd.randrange(0, 0x10000),
         req_id=rnd.randrange(0, 0x10000),
@@ -138,6 +143,17 @@ def make_s1_case(rnd: random.Random, cid: str) -> Case:
     frame_b = random_frame(rnd, max_payload=64)
 
     # 第二帧的首片长度：覆盖 12 字节（帧头刚好收全）到整帧减一
+    #
+    # frame_b 的载荷长度是随机的，可能恰好为 0 —— 此时整帧就等于帧头
+    # （12 字节），切分区间 [12, 12) 是空区间，randrange 会直接抛错。
+    # 这种"恰好抽到空区间"的边界必须显式兜住：给它补一个字节的载荷。
+    if len(frame_b) <= FRAME_HEADER_SIZE:
+        frame_b = build_frame(
+            method_id=0x1234,
+            req_id=0x5678,
+            msg_type=MsgType.REQUEST,
+            payload=b"\x00",
+        )
     split = rnd.randrange(FRAME_HEADER_SIZE, len(frame_b))
     chunks = [len(frame_a), split, len(frame_b) - split]
     return Case(cid, frame_a + frame_b, chunks)

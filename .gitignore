@@ -33,3 +33,7 @@ third_party/nanopb-0.4.9.3/
 
 # ---- opencode review 工作区 ----
 .opencode/
+
+# ---- agent 临时工作区（构建日志 / 会话记录，含本地凭据痕迹，不入库）----
+sessions/
+

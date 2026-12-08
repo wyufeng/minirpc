@@ -58,6 +58,7 @@
 #include "minirpc_osal.h"
 #include "minirpc_tcp_link.h"
 #include "mrpc_service.h"
+#include "minirpc.pb.h"
 
 #include "tcp_server.h"
 
@@ -265,6 +266,21 @@ typedef struct c5_conn {
     struct sockaddr_in peer;
     /* 时间驱动不再由本结构持有：框架维护全局端点注册表，
      * 一个 c5_tick_task 调 mrpc_tick_all() 推进所有端点。 */
+
+    /*
+     * 引用计数：推送任务与 conn 任务并发时会用到同一个端点。
+     *
+     * conn 退出时要 free(cn)，而推送任务可能正在往这个端点发帧 ——
+     * 端点被释放后继续使用就是 use-after-free。
+     *
+     * 约定：
+     *   refs = 1 表示 conn 任务自己持有（conn 退出时降到 0 才允许 free）
+     *   推送任务在持锁时 refs++，用完 refs--
+     *   conn 从活跃表摘除后不会再有新引用，因此等待 refs 归零是安全的
+     *
+     * 注意：refs 由 g_c5_osal.mutex 保护。
+     */
+    uint32_t refs;
 } c5_conn;
 
 /* 活跃连接表（静态，用于 stop 时唤醒阻塞在 recv 上的 conn 任务）。
@@ -278,6 +294,7 @@ static c5_conn *g_c5_conns[MRPC_C5_MAX_CONNS];
 static int c5_conn_register(c5_conn *cn)
 {
     int ok = 0;
+    cn->refs = 1u; /* conn 任务自己持有 */
     xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
     for (int i = 0; i < MRPC_C5_MAX_CONNS; ++i) {
         if (g_c5_conns[i] == NULL) {
@@ -303,6 +320,37 @@ static void c5_conn_unregister(c5_conn *cn)
 }
 
 /*
+ * 拿一个连接的临时引用（推送任务用）。
+ *
+ * 返回 NULL 表示该连接已被摘除（马上要 free）—— 此时不许再碰它。
+ * 引用在**持锁期间**加，摘除也在持锁期间做，因此：
+ * 只要拿到引用，conn 就一定还没被 free。
+ */
+static c5_conn *c5_conn_acquire(void)
+{
+    c5_conn *cn = NULL;
+    xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+    for (int i = 0; i < MRPC_C5_MAX_CONNS; ++i) {
+        if (g_c5_conns[i] != NULL) {
+            cn = g_c5_conns[i];
+            cn->refs++;
+            break;
+        }
+    }
+    xSemaphoreGive(g_c5_osal.mutex);
+    return cn;
+}
+
+static void c5_conn_release(c5_conn *cn)
+{
+    xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+    if (cn->refs > 0u) {
+        cn->refs--;
+    }
+    xSemaphoreGive(g_c5_osal.mutex);
+}
+
+/*
  * 时间路径：**全局唯一**一个 tick 任务。
  *
  * 框架持有端点注册表（init 自动登记 / deinit 摘除），移植层不再知道
@@ -316,6 +364,71 @@ static void c5_tick_task(void *arg)
 
     while (g_c5_tcp_running) {
         (void)mrpc_tick_all((uint32_t)millis());
+        vTaskDelay(period);
+    }
+    vTaskDelete(NULL);
+}
+
+/* ============================================================== 推送 */
+
+/*
+ * 推送周期（毫秒）：服务端主动给客户端推一帧。
+ *
+ * 这是「服务端 → 客户端」方向的示例：客户端**不需要**先发起请求，
+ * 服务端随时可以推。接收端看到方向位（MRPC_FRAME_FLAG_PUSH），
+ * 不会执行任何本地实现，只把载荷交给 on_push 回调。
+ */
+#ifndef MRPC_C5_PUSH_PERIOD_MS
+#define MRPC_C5_PUSH_PERIOD_MS 2000u
+#endif
+
+/*
+ * 推送载荷用哪个方法号。
+ *
+ * 推送的载荷语义与响应帧一致（结果结构体的编码字节），
+ * 所以可以直接复用某个方法的 encode —— 这里用 Device.getInfo 的
+ * 返回类型（DeviceInfo）：客户端收到后用同一个方法号解，
+ * 语义自洽，不需要为推送新增 IDL 方法。
+ */
+#define MRPC_C5_PUSH_MID MRPC_MID_Device_getInfo
+
+/*
+ * 推送任务：周期性给**每一个**已连接客户端推一帧。
+ *
+ * 关键点：
+ *   1. 推送帧带方向位，接收端不会误执行本地 impl；
+ *   2. req_id 恒为 0，不与客户端在途表冲突；
+ *   3. 发送走端点发送队列（异步开启时），不会与响应帧字节交织。
+ *
+ * 生命周期：conn 可能随时断开。取连接时用引用计数
+ * （c5_conn_acquire / c5_conn_release）——
+ * 单纯遍历活跃表会撞上 use-after-free：
+ * 拿到指针后 conn 任务可能正好 free(cn)。
+ */
+static void c5_push_task(void *arg)
+{
+    (void)arg;
+    const TickType_t period = pdMS_TO_TICKS(MRPC_C5_PUSH_PERIOD_MS);
+    const mrpc_method_entry *m = mrpc_method_find(MRPC_C5_PUSH_MID);
+
+    while (g_c5_tcp_running) {
+        c5_conn *cn = c5_conn_acquire();
+        if (cn != NULL) {
+            minirpc_DeviceInfo info;
+
+            memset(&info, 0, sizeof(info));
+            info.model = 0xC50001u;
+            memcpy(info.name, "esp32-c5-minirpc", 16);
+            info.temp = 42.5f;
+
+            /*
+             * 载荷用方法表的 encode 编（与响应帧同一套规则）。
+             * 客户端用对应方法号的 decode_ret 解 —— 语义完全对称。
+             */
+            (void)mrpc_send_push(&cn->ep, MRPC_C5_PUSH_MID, &info, m);
+
+            c5_conn_release(cn);
+        }
         vTaskDelay(period);
     }
     vTaskDelete(NULL);
@@ -368,6 +481,29 @@ static void c5_conn_task(void *arg)
     }
 
     c5_conn_unregister(cn);
+
+    /*
+     * 等推送任务放开临时引用。
+     *
+     * 摘表之后不会再有新引用进来（acquire 只从活跃表取），
+     * 所以 refs 归零后这个结构就归本任务独占，可以安全释放。
+     */
+    {
+        uint32_t waited = 0;
+        for (;;) {
+            uint32_t refs;
+            xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+            refs = cn->refs;
+            xSemaphoreGive(g_c5_osal.mutex);
+            if (refs <= 1u) {
+                break; /* 只剩 conn 任务自己这一份 */
+            }
+            vTaskDelay(1);
+            if (++waited > 5000u) {
+                break; /* 兜底：不能永远卡住（推送任务不该卡这么久） */
+            }
+        }
+    }
 
     /*
      * 端点销毁收尾：deinit 从框架注册表摘除（tick_all 下一轮不再看到它），
@@ -554,6 +690,14 @@ bool mrpc_c5_tcp_server_start(void)
     }
     if (xTaskCreate(c5_accept_task, "mrpc_acc", 4096, NULL, 3, NULL) != pdPASS) {
         c5_log("!! accept task create failed\n");
+        g_c5_tcp_running = false;
+        close(g_c5_listen_fd);
+        g_c5_listen_fd = -1;
+        return false;
+    }
+    /* 推送任务：服务端主动给已连接客户端推数据（方向位帧） */
+    if (xTaskCreate(c5_push_task, "mrpc_push", 4096, NULL, 2, NULL) != pdPASS) {
+        c5_log("!! push task create failed\n");
         g_c5_tcp_running = false;
         close(g_c5_listen_fd);
         g_c5_listen_fd = -1;

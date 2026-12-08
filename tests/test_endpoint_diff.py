@@ -123,7 +123,7 @@ def frame_line(kind: str, frame: bytes) -> str:
     payload = frame_payload(frame)
     return (
         f"{kind} method={method_id} req={req_id} "
-        f"type={int(msg_type) & 0x7F} flags={flags} payload={payload.hex()}"
+        f"type={int(msg_type) & 0x3F} flags={flags} payload={payload.hex()}"
     )
 
 
