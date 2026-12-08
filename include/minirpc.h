@@ -58,6 +58,21 @@ extern "C" {
 #endif
 
 /*
+ * 框架端点注册表容量（mrpc_tick_all 遍历的上限）。
+ *
+ * 框架持有全局注册表：endpoint_init 自动登记、endpoint_deinit 摘除，
+ * 时间驱动只需调一次 mrpc_tick_all(now) 即可推进所有端点。
+ * 静态数组、零动态内存；超出容量时 init 仍成功但该端点不进注册表
+ * （不会崩，只是拿不到统一 tick —— 调用方可用 can_free 之外另行处理）。
+ *
+ * 默认 8：对齐 ESP32 lwIP 的常见连接上限（CONFIG_LWIP_MAX_SOCKETS=16 的一半）。
+ * 编译期覆盖：-DMRPC_MAX_ENDPOINTS=16
+ */
+#ifndef MRPC_MAX_ENDPOINTS
+#define MRPC_MAX_ENDPOINTS 8u
+#endif
+
+/*
  * 方法结构体的最大字节数（请求/响应消息结构体）。
  *
  * 这是「方法表允许的上限」：方法表里声明的 args_size / ret_size /
@@ -709,6 +724,44 @@ int mrpc_endpoint_on_frame(mrpc_endpoint *ep, mrpc_forward_table *fwd,
  * 框架内部对该端点的共享状态（客户端在途表、异步在途表）都做了加锁保护。
  */
 void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
+
+/*
+ * 统一时间驱动（框架级入口）：一次推进**所有已注册端点**。
+ *
+ * 框架持有端点注册表（init 自动登记、deinit 摘除），移植方只需把这一个
+ * 调用挂到某个 tick 源上（esp_timer / 任务循环 / 裸机定时器），
+ * 不必知道系统里有几个端点、也不必自己维护端点列表。
+ *
+ * 内部对每个端点调用 mrpc_endpoint_tick(ep, now_ms)，语义完全相同。
+ * 实现要点：
+ *   - 持锁只做**指针快照**，放锁后逐个 tick —— tick 内部各子步骤会
+ *     自己拿同一把锁，持锁调用会自锁死锁；
+ *   - tick_refs 记录「快照已取出、尚未 tick 完」的端点，deinit 据此等收敛。
+ *
+ * MRPC_ASYNC_TICK=0 时为空桩（API 恒在，移植方代码不需要条件编译）。
+ * 返回本次实际 tick 的端点数（空桩恒返回 0）。
+ */
+int mrpc_tick_all(uint32_t now_ms);
+
+/*
+ * 从框架注册表摘除端点（生命周期终点）。
+ *
+ * 摘除后 mrpc_tick_all 不再看到该端点；内部同时标记 async 端点为不活跃。
+ * 本函数**不阻塞等待**在途 tick（框架层是纯 C99，没有 yield 原语）——
+ * 调用方在 free(ep) 之前应该用 mrpc_endpoint_can_free() 确认收敛。
+ */
+void mrpc_endpoint_deinit(mrpc_endpoint *ep);
+
+/*
+ * 端点是否已收敛、可以安全释放。
+ *
+ * 同时满足：异步在途 pending==0 且没有在途的 tick 快照引用。
+ * 调用方典型写法：
+ *     mrpc_endpoint_deinit(ep);
+ *     while (!mrpc_endpoint_can_free(ep)) yield();  // 让出 CPU
+ *     free(ep);
+ */
+int mrpc_endpoint_can_free(const mrpc_endpoint *ep);
 
 /* 构造并发送一个响应帧（编码由端点协商状态与方法的 layout_capable 决定） */
 int mrpc_send_response(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id,

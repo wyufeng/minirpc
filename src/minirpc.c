@@ -119,6 +119,61 @@ static int mrpc_endpoint_neg_tx_send(struct mrpc_negotiation *neg, const uint8_t
     return mrpc_async_tx_send(ep, frame, len);
 }
 
+/* ------------------------------------------------------------ 端点注册表 */
+
+/*
+ * 框架持有的全局端点表：init 自动登记、deinit 摘除、tick_all 遍历。
+ *
+ * 两个字段的含义：
+ *   - tick_refs：有多少个 tick_all 快照已经取出了这个端点、但还没 tick 完。
+ *     deinit 之后必须等它归零才能 free(ep)，否则 tick 会踩已释放内存。
+ *   - closing：deinit 已调用但 tick_refs 未归零。tick_all 跳过 closing 条目，
+ *     避免「正在销毁的端点」又启动新一轮 tick。
+ *
+ * 容量上限见 MRPC_MAX_ENDPOINTS。满了时 init 仍成功（端点可用），
+ * 只是不进注册表 —— 该端点需要调用方自己 tick，不会崩。
+ */
+typedef struct {
+    mrpc_endpoint *ep;
+    uint16_t tick_refs;
+    uint8_t closing;
+} mrpc_reg_entry;
+
+static mrpc_reg_entry g_ep_registry[MRPC_MAX_ENDPOINTS];
+
+/* 调用方持锁 */
+static int reg_find(const mrpc_endpoint *ep)
+{
+    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ENDPOINTS; ++i) {
+        if (g_ep_registry[i].ep == ep) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+static void reg_add(mrpc_endpoint *ep)
+{
+    mrpc_async_lock();
+    /* 同一指针重复 init：先摘掉旧槽位，避免表里出现两份 */
+    int old = reg_find(ep);
+    if (old >= 0) {
+        g_ep_registry[old].ep = NULL;
+        g_ep_registry[old].tick_refs = 0;
+        g_ep_registry[old].closing = 0;
+    }
+    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ENDPOINTS; ++i) {
+        /* 空槽或「已摘除且无在途 tick」的槽位可复用 */
+        if (g_ep_registry[i].ep == NULL) {
+            g_ep_registry[i].ep = ep;
+            g_ep_registry[i].tick_refs = 0;
+            g_ep_registry[i].closing = 0;
+            break;
+        }
+    }
+    mrpc_async_unlock();
+}
+
 /* ------------------------------------------------------------ 端点 */
 
 void mrpc_endpoint_init_ex(mrpc_endpoint *ep, const char *name, mrpc_link *link,
@@ -148,6 +203,9 @@ void mrpc_endpoint_init_ex(mrpc_endpoint *ep, const char *name, mrpc_link *link,
      * neg 嵌在端点里，所以回调可以从 neg 反查端点（container_of）。
      */
     ep->neg.tx_send = mrpc_endpoint_neg_tx_send;
+
+    /* 自动登记到框架注册表，统一时间驱动才能遍历到它 */
+    reg_add(ep);
 }
 
 void mrpc_endpoint_init(mrpc_endpoint *ep, const char *name, mrpc_link *link,
@@ -946,4 +1004,106 @@ void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms)
     (void)ep;
     (void)now_ms;
 #endif
+}
+
+int mrpc_tick_all(uint32_t now_ms)
+{
+#if MRPC_ASYNC_TICK
+    mrpc_endpoint *snap[MRPC_MAX_ENDPOINTS];
+    uint16_t idx[MRPC_MAX_ENDPOINTS];
+    int n = 0;
+    int j;
+
+    /*
+     * 阶段 1：持锁快照。
+     *
+     * 只拷指针、不在这里调 tick —— tick 内部的 set_time / scan /
+     * tx_flush / expire 每一个都会拿同一把池锁，持锁调用就是自锁死锁。
+     * 同时给每个端点记一次 tick_refs，deinit 据此判断能否释放。
+     */
+    mrpc_async_lock();
+    for (uint16_t i = 0; i < (uint16_t)MRPC_MAX_ENDPOINTS; ++i) {
+        mrpc_reg_entry *e = &g_ep_registry[i];
+        if (e->ep != NULL && !e->closing) {
+            snap[n] = e->ep;
+            idx[n] = i;
+            e->tick_refs++;
+            n++;
+        }
+    }
+    mrpc_async_unlock();
+
+    /* 阶段 2：锁外逐个 tick —— 与单个 mrpc_endpoint_tick 语义完全相同 */
+    for (j = 0; j < n; ++j) {
+        mrpc_endpoint_tick(snap[j], now_ms);
+    }
+
+    /* 阶段 3：归还 tick_refs；已摘表且归零的槽位在此真正释放、可复用 */
+    mrpc_async_lock();
+    for (j = 0; j < n; ++j) {
+        mrpc_reg_entry *e = &g_ep_registry[idx[j]];
+        if (e->tick_refs > 0u) {
+            e->tick_refs--;
+        }
+        if (e->closing && e->tick_refs == 0u) {
+            e->ep = NULL;
+            e->closing = 0;
+        }
+    }
+    mrpc_async_unlock();
+    return n;
+#else
+    (void)now_ms;
+    return 0;
+#endif
+}
+
+void mrpc_endpoint_deinit(mrpc_endpoint *ep)
+{
+    if (ep == NULL) {
+        return;
+    }
+
+    /*
+     * 摘表：tick_all 的下一轮快照将不再看到本端点。
+     * closing 引脚让「已取出但还没 tick 完」的快照自然收敛：
+     * 那些快照的 tick_refs 会在阶段 3 归零，can_free 据此放行。
+     */
+    mrpc_async_lock();
+    int at = reg_find(ep);
+    if (at >= 0) {
+        if (g_ep_registry[at].tick_refs == 0u) {
+            /* 无在途 tick：立即清槽，注册表名额可复用 */
+            g_ep_registry[at].ep = NULL;
+            g_ep_registry[at].closing = 0;
+        } else {
+            /* 有在途 tick：标记 closing，等 tick_all 阶段 3 归零后清槽 */
+            g_ep_registry[at].closing = 1;
+        }
+    }
+    mrpc_async_unlock();
+
+    /* 标记异步端点不活跃（宏关闭时是空桩） */
+    mrpc_async_endpoint_close(ep);
+}
+
+int mrpc_endpoint_can_free(const mrpc_endpoint *ep)
+{
+    if (ep == NULL) {
+        return 1;
+    }
+
+    int in_flight_tick = 0;
+    mrpc_async_lock();
+    int at = reg_find(ep);
+    if (at >= 0 && g_ep_registry[at].tick_refs > 0u) {
+        in_flight_tick = 1;
+    }
+    mrpc_async_unlock();
+
+    if (in_flight_tick) {
+        return 0;
+    }
+    /* 异步在途归零（宏关闭时空桩恒返回 0） */
+    return mrpc_async_endpoint_pending(ep) == 0u;
 }

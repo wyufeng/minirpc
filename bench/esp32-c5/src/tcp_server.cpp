@@ -263,10 +263,8 @@ typedef struct c5_conn {
     minirpc_tcp_link link;
     mrpc_endpoint ep;
     struct sockaddr_in peer;
-    /* 用 C11 原子而非 volatile：跨任务握手需要 happens-before，
-     * volatile 只保证不被优化掉，TSAN 会报竞态（同 test_concurrent_tcp.c 的教训）。 */
-    int tick_stop;   /* conn 置 1 = 请求 tick 退出 */
-    int tick_done;   /* tick 置 1 = 已真正退出（conn 等它，防 UAF） */
+    /* 时间驱动不再由本结构持有：框架维护全局端点注册表，
+     * 一个 c5_tick_task 调 mrpc_tick_all() 推进所有端点。 */
 } c5_conn;
 
 /* 活跃连接表（静态，用于 stop 时唤醒阻塞在 recv 上的 conn 任务）。
@@ -305,53 +303,42 @@ static void c5_conn_unregister(c5_conn *cn)
 }
 
 /*
- * 时间路径：每个端点一个 tick 任务。
+ * 时间路径：**全局唯一**一个 tick 任务。
  *
- * 旧版把 tick 塞在 conn 的收帧循环里，5ms 一次，空连接也空转。
- * 现在收帧改为纯阻塞 recv（无帧不醒），时间驱动独立成这个低优先级任务。
- * 与收帧任务并发访问 ep->now_ms / 在途表是安全的 —— 框架内部已加锁
- * （见 98449bc 的时钟锁修复与 test_concurrent_tcp.c C6 用例）。
+ * 框架持有端点注册表（init 自动登记 / deinit 摘除），移植层不再知道
+ * 系统里有几个端点，也不必为每个端点起任务 —— 只把这一个调用挂到
+ * 时基上即可。mrpc_tick_all() 内部逐个推进所有注册端点。
  */
 static void c5_tick_task(void *arg)
 {
-    c5_conn *cn = (c5_conn *)arg;
+    (void)arg;
     const TickType_t period = pdMS_TO_TICKS(MRPC_C5_TICK_PERIOD_MS);
 
-    while (g_c5_tcp_running && !__atomic_load_n(&cn->tick_stop, __ATOMIC_ACQUIRE)) {
-        mrpc_endpoint_tick(&cn->ep, (uint32_t)millis());
+    while (g_c5_tcp_running) {
+        (void)mrpc_tick_all((uint32_t)millis());
         vTaskDelay(period);
     }
-
-    __atomic_store_n(&cn->tick_done, 1, __ATOMIC_RELEASE); /* conn 据此确认可安全 free(cn) */
     vTaskDelete(NULL);
 }
 
 /*
- * 一个连接 = 两条任务 = 一个端点 = 一条链路：
+ * 一个连接 = 一条任务 = 一个端点 = 一条链路：
  *   - conn 任务：纯阻塞 recv → on_frame（无帧时完全不占 CPU）
- *   - tick 任务：MRPC_C5_TICK_PERIOD_MS 周期推进端点时钟
+ *   - 时间驱动：全局唯一 tick 任务调 mrpc_tick_all()
  *
  * 耗时方法在**全局 worker 任务**里跑（sleep 让出 CPU），
  * 判权后由 worker 自己把响应帧写出去（经端点发送队列）。
  *
- * 端点时钟在 tick 任务启动**之前**先对齐一次：deadline 用相对时钟算，
+ * 端点时钟在 init 之后先对齐一次：deadline 用相对时钟算，
  * tick 喂的是绝对 millis()，不同步会让首个请求被秒判超时。
  */
 static void c5_conn_task(void *arg)
 {
     c5_conn *cn = (c5_conn *)arg;
-    TaskHandle_t tick_handle = NULL;
 
     mrpc_endpoint_init(&cn->ep, "c5srv", &cn->link.link, minirpc_tcp_link_ops());
     mrpc_endpoint_set_async_timeout(&cn->ep, 5000u);
     mrpc_endpoint_set_time(&cn->ep, (uint32_t)millis());
-
-    __atomic_store_n(&cn->tick_stop, 0, __ATOMIC_RELEASE);
-    __atomic_store_n(&cn->tick_done, 0, __ATOMIC_RELEASE);
-    if (xTaskCreate(c5_tick_task, "mrpc_tick", 2048, cn, 1, &tick_handle) != pdPASS) {
-        c5_log("!! tick task create failed\n");
-        __atomic_store_n(&cn->tick_done, 1, __ATOMIC_RELEASE); /* 无 tick 任务，收尾无需等 */
-    }
 
     /*
      * 数据路径：纯阻塞 recv，一帧都不落就一直睡。
@@ -380,27 +367,17 @@ static void c5_conn_task(void *arg)
         /* MRPC_ERR_TIMEOUT 在阻塞模式下不会出现；其余错误继续等 */
     }
 
-    /* 停 tick 任务并等它真正退出 —— 否则它会访问已 free 的 cn */
-    __atomic_store_n(&cn->tick_stop, 1, __ATOMIC_RELEASE);
-    while (!__atomic_load_n(&cn->tick_done, __ATOMIC_ACQUIRE)) {
-        vTaskDelay(1);
-    }
-
     c5_conn_unregister(cn);
 
     /*
-     * 端点销毁前的收尾（v2 架构）：
-     *   1. close：端点不再接受新提交（in-flight 的请求继续跑完）
-     *   2. 等 pending 归零：全局队列里不再有指向本端点的元素
-     *      —— 否则 worker 之后取到它就是 use-after-free
-     *
-     * mrpc_async_endpoint_pending() 是**唯一事实源**（async_refs），
-     * 不需要适配层自己再维护一份 active 计数。
+     * 端点销毁收尾：deinit 从框架注册表摘除（tick_all 下一轮不再看到它），
+     * 然后等 can_free —— 它同时覆盖「异步在途归零」与「在途 tick 快照归零」。
+     * 框架层是纯 C99 不能 yield，所以等待循环留在移植层。
      */
-    mrpc_async_endpoint_close(&cn->ep);
+    mrpc_endpoint_deinit(&cn->ep);
     {
         uint32_t waited = 0;
-        while (mrpc_async_endpoint_pending(&cn->ep) > 0u && waited < 5000u) {
+        while (!mrpc_endpoint_can_free(&cn->ep) && waited < 5000u) {
             vTaskDelay(1);
             waited++;
         }
@@ -438,8 +415,6 @@ static void c5_accept_task(void *arg)
             continue;
         }
         cn->peer = peer;
-        __atomic_store_n(&cn->tick_stop, 0, __ATOMIC_RELEASE);
-        __atomic_store_n(&cn->tick_done, 0, __ATOMIC_RELEASE);
 
         /* 先登记再起任务：表满时 conn 无法被 stop 唤醒，必须拒绝连接 */
         if (!c5_conn_register(cn)) {
@@ -570,6 +545,13 @@ bool mrpc_c5_tcp_server_start(void)
     }
 
     g_c5_tcp_running = true;
+    if (xTaskCreate(c5_tick_task, "mrpc_tick", 2048, NULL, 1, NULL) != pdPASS) {
+        c5_log("!! tick task create failed\n");
+        g_c5_tcp_running = false;
+        close(g_c5_listen_fd);
+        g_c5_listen_fd = -1;
+        return false;
+    }
     if (xTaskCreate(c5_accept_task, "mrpc_acc", 4096, NULL, 3, NULL) != pdPASS) {
         c5_log("!! accept task create failed\n");
         g_c5_tcp_running = false;

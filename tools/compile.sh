@@ -104,6 +104,10 @@ gcc $OPT $INC -DMRPC_ASYNC_TICK=1 -o build/test_tick_semantics tests/test_tick_s
 gcc $OPT $INC -DMRPC_ASYNC_TICK=0 -o build/test_tick_semantics_stub tests/test_tick_semantics.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
+echo "-- 编译 test_tick_all（框架注册表 + 统一时间驱动） --"
+gcc $OPT $INC -DMRPC_ASYNC_TICK=1 -o build/test_tick_all tests/test_tick_all.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
 # ---------------------------------------------------------------- 宏矩阵（4 组）
 #
 # MRPC_ENABLE_ASYNC × MRPC_ASYNC_TICK 的四种组合都必须能编译通过：
@@ -193,6 +197,10 @@ echo
 echo "===== tick 语义回归（TICK=1 判超时 / TICK=0 空桩不判） ====="
 ./build/test_tick_semantics
 ./build/test_tick_semantics_stub
+
+echo
+echo "===== 统一时间驱动回归（注册表 / tick_all / deinit 摘表） ====="
+./build/test_tick_all
 
 echo
 echo "===== 真实并发回归（真线程 + 真 TCP：并行度 / req_id 配对 / payload 不串） ====="

@@ -170,17 +170,27 @@ use_layout = method->layout_capable
 int  mrpc_endpoint_on_frame(mrpc_endpoint *ep, mrpc_forward_table *fwd,
                             const mrpc_frame_view *view);
 
-/* 时间路径：移植层周期性调用（now_ms 由移植方给，框架不读系统时钟） */
+/* 时间路径（推荐）：框架持有端点注册表，移植层只挂这一个调用 */
+int  mrpc_tick_all(uint32_t now_ms);
+
+/* 时间路径（底层单端点 API：测试/手动推进用，移植层通常不直接调） */
 void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
+
+/* 端点生命周期：init 自动登记，deinit 摘表 */
+void mrpc_endpoint_deinit(mrpc_endpoint *ep);
+int  mrpc_endpoint_can_free(const mrpc_endpoint *ep);
 ```
 
 | API | 做什么 | 不做什么 |
 |---|---|---|
 | `mrpc_endpoint_on_frame` | 分发这一帧 + **无条件**回调 `on_view_consumed`（SHM 链路靠它释放槽位） | 不刷新时钟、不扫在途表、不回收超时 |
-| `mrpc_endpoint_tick` | `set_time(now_ms)` → `async_scan` → `tx_flush` → `client_expire` | 不取帧、不分发 |
+| `mrpc_tick_all` | 对**所有已注册端点**逐个 `endpoint_tick`，返回推进的端点数 | 不取帧、不分发；移植层不需要知道端点数量 |
+| `mrpc_endpoint_tick` | 单个端点 `set_time(now_ms)` → `async_scan` → `tx_flush` → `client_expire` | 不取帧、不分发 |
+| `mrpc_endpoint_deinit` | 从注册表摘除 + 标记不活跃（下一轮 tick_all 不再看到） | 不阻塞等在途 tick（框架层无 yield 原语） |
 
 链路 vtable 因此只剩三项：`send_frame` / `on_view_consumed` / `flush_tx`。
 **收帧由移植层自己做**（成帧逻辑留在传输层），框架不参与。
+**端点注册表由框架持有**——「系统里有几个端点」是框架知识，不进传输层。
 
 ### 编译期开关
 
@@ -188,6 +198,7 @@ void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
 |---|---:|---|
 | `MRPC_ENABLE_ASYNC` | 0 | 异步 job 池是否编入 |
 | `MRPC_ASYNC_TICK` | 0 | tick 是否做超时扫描。`0` = 空桩（API 仍在，移植方代码无需条件编译）；`1` = 完整实现 |
+| `MRPC_MAX_ENDPOINTS` | 8 | 框架端点注册表容量（`mrpc_tick_all` 一次最多推进的端点数） |
 
 四组组合都必须能编译：
 
@@ -203,7 +214,7 @@ void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
 > 若提交时时钟还是初值 0 而真实时钟是个大数，下一轮 tick 会把它判成「早就超时」。
 > 典型写法是**先 tick、再收帧分发**。
 
-### C5 落地示例（两条路径分到两个任务）
+### C5 落地示例（每条连接一个收帧任务，全局一个 tick 任务）
 
 `bench/esp32-c5/src/tcp_server.cpp` 是完整参考实现：
 
@@ -214,11 +225,16 @@ while (running) {
     if (rc == MRPC_OK) mrpc_endpoint_on_frame(&ep, NULL, &view);
 }
 
-/* 时间路径：每端点一个低优先级任务，20ms 周期 */
-while (running && !tick_stop) {
-    mrpc_endpoint_tick(&ep, (uint32_t)millis());
+/* 时间路径：全局唯一一个低优先级任务，20ms 周期 */
+while (running) {
+    mrpc_tick_all((uint32_t)millis());   /* 一次推进所有端点 */
     vTaskDelay(pdMS_TO_TICKS(20));
 }
+
+/* 连接收尾：摘表 → 等收敛 → 释放 */
+mrpc_endpoint_deinit(&ep);
+while (!mrpc_endpoint_can_free(&ep)) vTaskDelay(1);
+free(cn);
 ```
 
 要点：
@@ -226,6 +242,10 @@ while (running && !tick_stop) {
   `select(timeval=NULL)` 无限等——不再有 5ms / 15ms 轮询空转。
 - tick 可与收帧**并发**，前提是时钟读写已纳入框架的 `pool_lock`（本版本已做，
   `tests/test_concurrent_tcp.c` 的 C6 用例供 TSAN 验证）。
+- 注册表容量 `MRPC_MAX_ENDPOINTS` 默认 8（编译期可覆盖），满了时 init 仍成功
+  但该端点不进注册表。C5 上限 8 连接正好对齐。
+- `mrpc_tick_all` 持锁只做指针快照、锁外逐个 tick —— tick 内部各子步骤会拿
+  同一把锁，持锁调用会自锁死锁；`deinit` 用 `tick_refs` 等在途快照归零。
 - stop 时必须 `shutdown(SHUT_RDWR)` 所有活跃 conn 的 socket，
   否则阻塞在 recv 上的任务永远不醒、socket 泄漏。C5 用静态活跃连接表实现。
 
