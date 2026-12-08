@@ -1,8 +1,8 @@
 /*
- * minirpc - TCP 链路实现（框架侧的可选传输层）
+ * minirpc - TCP 链路实现（BSD socket 移植层）
  *
- * 为什么要有这一层
- * ----------------
+ * 为什么这一层在 ports/ 下
+ * ----------------------
  * minirpc 原本只有两种传输：共享内存槽位（bench/esp32-c5 的 shm_link）与
  * 内存管道（测试用）。两者都不是**字节流**：它们天然以「整帧」为单位搬运。
  *
@@ -12,8 +12,8 @@
  *   1. 粘包/半包处理 —— 用框架已有的 mrpc_frame_parser 做增量组帧。
  *      解析器语义（重同步、溢出裁剪）与 Python 侧逐字节对齐，
  *      不重新实现一套，避免两侧分叉。
- *   2. 「一帧一次」的取帧语义 —— mrpc_link_ops 要求 recv_frame_view()
- *      一次返回**一整帧**的视图，框架才能 dispatch。
+ *   2. 「一帧一次」的取帧语义 —— 移植层应用收到完整帧后
+ *      调 mrpc_endpoint_on_frame() 交给框架分发。
  *
  * 关键设计决策
  * ------------
@@ -24,35 +24,26 @@
  *    这样视图在框架 dispatch 期间稳定，不受后续 recv 影响。
  *    代价是一次 memcpy —— 对 TCP 来说这个代价远小于省掉它的复杂度。
  *
- * B. recv_frame_view 必须**有界返回**
- *    框架的异步路径要求 recv 无数据时返回 MRPC_ERR_TIMEOUT 而不是无限阻塞
- *    （docs/异步job池设计契约v1.md §8）。否则 poll 线程永远回不到
- *    「扫在途表」那一步，已超时的请求就永远收不到错误帧。
- *    因此这里用 select() 设一个短超时（默认 5ms）而不是阻塞 recv。
+ * B. **框架不再拥有收帧入口**
+ *    收帧是**移植层的事**：框架的 mrpc_link_ops vtable 现在只有
+ *    「发送器 + 视图归还钩子 + 发送缓冲推送」三项（见 minirpc_link.h）。
+ *    取帧由本移植层提供 minirpc_tcp_link_recv()，应用拿到完整帧后
+ *    调 mrpc_endpoint_on_frame()。
  *
- * C. 不依赖任何 OS 特有头文件
+ *    这条边界让「框架必须无阻塞」这条约束彻底消失：
+ *    移植层可以按自己的节奏收帧（阻塞收 / 带超时收 / 事件驱动），
+ *    框架不参与，也就不需要「无数据时有界返回」这种扭曲的契约。
+ *
+ * C. 超时由移植层自己选
+ *    minirpc_tcp_link_recv() 的 timeout_ms 是**应用传进来的**：
+ *      - 0（传 MRPC_TCP_RECV_BLOCK）= 一直阻塞到有数据；
+ *      - >0 = 最多等这么久，没数据返回 MRPC_ERR_TIMEOUT。
+ *    超时粒度是**应用层的节奏选择**，不是框架强加的。
+ *
+ * D. 不依赖任何 OS 特有头文件
  *    只用 POSIX socket API（socket/bind/listen/accept/connect/recv/send/select）。
  *    Linux、macOS、Windows(ws2tcpip) 与 ESP-IDF 的 lwIP 都提供这套 API。
  *    Windows 需要先调用 WSAStartup —— 见 minirpc_tcp_link_wsa_init()。
- *
- * D. **没有唤醒通道**（2026-12-07 重构）
- *    ------------------------------------------------------------------
- *    旧实现在每条连接上额外开一对 UDP 回环 socket，专门用来「叫醒 poll 线程」
- *    （worker 跑完 → 敲一下 → poll 线程立刻去发响应）。
- *    这套东西有两个问题：
- *      1. 每条连接占 3 个 socket（数据 + UDP 读 + UDP 写），连接数一多就吃不消；
- *      2. ESP32 内部任务之间的唤醒**不该走网络栈** —— 自造一个 UDP 协议
- *         只为了让两个 FreeRTOS 任务说句话，既绕又不可靠（datagram 会丢）。
- *
- *    新方案：**响应由 worker 自己写出去**（MQ+Lock 路线）。
- *      - worker 判权成功后，把响应帧放进端点的发送队列，
- *        由拿到「发送权」的一方在**端点锁之外**直接写 socket；
- *      - 于是「worker 干完了但没人来取」这个窗口根本不存在，
- *        也就**不需要唤醒通道**了；
- *      - poll 线程只负责：收帧分发、判超时、推链路内部没写完的字节。
- *        它的 5ms 轮询只影响「超时判定的粒度」，不影响响应延迟。
- *
- *    结论：一条连接 = **一个 socket**。
  *
  * E. 发送是**非阻塞**的，且带链路内发送缓冲
  *    ------------------------------------------------------------------
@@ -75,7 +66,7 @@
  * --------
  * 单个 minirpc_tcp_link 实例的**缓冲与解析器**不是线程安全的：
  * 约定一条 TCP 连接 = 一个链路实例 = 一个端点，
- * 由**一个线程**负责 poll（收发方向）。
+ * 由**一个线程**负责收帧与分发。
  *
  * 唯一的例外是发送：异步路径下 worker 也会往同一个 socket 写。
  * 框架用「端点发送队列 + 发送权标志」保证同一时刻只有一个写者
@@ -117,16 +108,11 @@ extern "C" {
 #endif
 
 /*
- * recv 超时（毫秒）。
+ * minirpc_tcp_link_recv() 的「一直阻塞」取值。
  *
- * 决定 poll 的「空转粒度」：链路安静时，poll 线程每 5ms 醒一次扫在途表。
- * 调小 → 超时判定更准、CPU 占用更高；调大 → 反之。
- *
- * 注意：**不影响响应延迟** —— 响应是 worker 自己写出去的。
+ * 传它表示「等到有帧为止」，不设应用层超时。
  */
-#ifndef MRPC_TCP_RECV_TIMEOUT_MS
-#define MRPC_TCP_RECV_TIMEOUT_MS 5
-#endif
+#define MRPC_TCP_RECV_BLOCK 0xFFFFFFFFu
 
 /* 链路内部状态。把它作为结构体的第一个成员（embed）使用。 */
 typedef struct {
@@ -135,7 +121,6 @@ typedef struct {
     mrpc_frame_parser parser; /* 增量组帧器 */
     uint8_t frame_buf[MRPC_TCP_FRAME_BUF_SIZE]; /* 取出的帧的稳定副本 */
     uint16_t frame_len;
-    uint32_t recv_timeout_ms;
 
     /*
      * 链路内部发送缓冲（非阻塞发送的落点）。
@@ -148,7 +133,7 @@ typedef struct {
     uint16_t tx_off;
 } minirpc_tcp_link;
 
-/* 链路 ops（send_frame / recv_frame_view / on_view_consumed / flush_tx）。 */
+/* 链路 ops（send_frame / on_view_consumed / flush_tx）。 */
 const mrpc_link_ops *minirpc_tcp_link_ops(void);
 
 /*
@@ -162,9 +147,27 @@ void minirpc_tcp_link_init(minirpc_tcp_link *tl, int fd);
 void minirpc_tcp_link_close(minirpc_tcp_link *tl);
 
 /*
+ * 取一整帧（移植层应用调用）。
+ *
+ * timeout_ms：
+ *   MRPC_TCP_RECV_BLOCK —— 一直阻塞，直到取到一帧或链路出错；
+ *   >0                —— 最多等这么久；超时返回 MRPC_ERR_TIMEOUT。
+ *
+ * 返回：
+ *   MRPC_OK          —— 取到一帧，out 指向链路自有的稳定缓冲
+ *                       （视图在下次调用本函数之前有效）；
+ *   MRPC_ERR_TIMEOUT —— 超时，没有数据（链路口未被关闭）；
+ *   MRPC_ERR_DISPATCH—— 对端关闭或 socket 出错（连接应当收尾）。
+ *
+ * 拿到帧之后由应用调 mrpc_endpoint_on_frame() 交给框架分发。
+ * 本函数**不碰框架**：它只负责把字节流拼成一帧。
+ */
+int minirpc_tcp_link_recv(minirpc_tcp_link *tl, mrpc_frame_view *out, uint32_t timeout_ms);
+
+/*
  * 把链路内部发送缓冲里的待发字节推出去。
  *
- * 框架每轮 poll 调一次（通过 mrpc_link_ops.flush_tx）。
+ * 框架每轮 tick 调一次（通过 mrpc_link_ops.flush_tx）。
  * 返回 MRPC_OK 表示「当前没有积压」或「已全部推完」。
  */
 int minirpc_tcp_link_flush_tx(minirpc_tcp_link *tl);

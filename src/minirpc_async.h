@@ -78,4 +78,26 @@ void mrpc_async_tx_flush(mrpc_endpoint *ep);
  */
 int mrpc_async_req_id_in_use(const mrpc_endpoint *ep, uint16_t req_id);
 
+/*
+ * ------------------------------------------------------------ 临界区
+ *
+ * 框架内部的**全局临界区**（客户端在途表与异步在途表共用同一把锁）。
+ *
+ * 存在的理由：tick 路径与数据路径现在可以并发跑
+ * （tick 任务判超时，数据路径收帧派发），两者都要动端点上的共享表。
+ * 单任务时代这两条路径是串行的，没有锁也安全；
+ * 拆成两个 API 之后必须有锁，否则会出现
+ * 「tick 正在摘除条目，数据路径同时把响应配对给同一条目」这类撕裂。
+ *
+ * 语义：
+ *   - 临界区**不得**跨越用户回调（回调里可能重入 RPC）；
+ *   - 临界区**不得**做阻塞式 socket 写。
+ *
+ * 宏关闭时（MRPC_ENABLE_ASYNC=0）：**空操作**。
+ * 此时框架整体是单线程用法（见 minirpc.h 的内存模型约定），
+ * 且异步池根本没有注入 OSAL —— 没有任何锁原语可用。
+ */
+void mrpc_async_lock(void);
+void mrpc_async_unlock(void);
+
 #endif /* MINIRPC_ASYNC_H */

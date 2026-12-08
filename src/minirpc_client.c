@@ -57,48 +57,65 @@ static int error_code_from_payload(const uint8_t *payload, uint16_t len)
  *
  * 摘除与查找必须原子：回调里可能再次发起调用（占用刚腾出的槽位），
  * 因此先摘除再回调。
+ *
+ * 临界区只包住「查表 + 摘除」这一小段，**不跨回调**：
+ * 回调里可能重入 RPC（mrpc_call_async → inflight_add → 再取锁），
+ * 持锁回调 = 自死锁。
  */
 int mrpc_client_inflight_take(mrpc_endpoint *ep, uint16_t req_id, mrpc_inflight_entry *out)
 {
+    int found = 0;
+
     if (ep == NULL || out == NULL) {
         return 0;
     }
+    mrpc_async_lock();
     for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
         if (ep->inflight[i].used && ep->inflight[i].req_id == req_id) {
             *out = ep->inflight[i];
             ep->inflight[i].used = 0;
             ep->inflight[i].cb = NULL;
             ep->inflight[i].ctx = NULL;
-            return 1;
+            found = 1;
+            break;
         }
     }
-    return 0;
+    mrpc_async_unlock();
+    return found;
 }
 
 int mrpc_client_req_id_in_use(const mrpc_endpoint *ep, uint16_t req_id)
 {
+    int used = 0;
+
     if (ep == NULL) {
         return 0;
     }
+    mrpc_async_lock();
     for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
         if (ep->inflight[i].used && ep->inflight[i].req_id == req_id) {
-            return 1;
+            used = 1;
+            break;
         }
     }
-    return 0;
+    mrpc_async_unlock();
+    return used;
 }
 
 int mrpc_client_inflight_count(const mrpc_endpoint *ep)
 {
     int n = 0;
+
     if (ep == NULL) {
         return 0;
     }
+    mrpc_async_lock();
     for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
         if (ep->inflight[i].used) {
             n++;
         }
     }
+    mrpc_async_unlock();
     return n;
 }
 
@@ -106,6 +123,9 @@ int mrpc_client_inflight_count(const mrpc_endpoint *ep)
 static int inflight_add(mrpc_endpoint *ep, uint16_t req_id, uint16_t method_id, mrpc_call_cb cb,
                         void *ctx, uint32_t deadline_ms)
 {
+    int added = 0;
+
+    mrpc_async_lock();
     for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
         if (!ep->inflight[i].used) {
             ep->inflight[i].used = 1;
@@ -114,22 +134,26 @@ static int inflight_add(mrpc_endpoint *ep, uint16_t req_id, uint16_t method_id, 
             ep->inflight[i].deadline_ms = deadline_ms;
             ep->inflight[i].ctx = ctx;
             ep->inflight[i].cb = cb;
-            return 1;
+            added = 1;
+            break;
         }
     }
-    return 0;
+    mrpc_async_unlock();
+    return added;
 }
 
 static void inflight_remove(mrpc_endpoint *ep, uint16_t req_id)
 {
+    mrpc_async_lock();
     for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
         if (ep->inflight[i].used && ep->inflight[i].req_id == req_id) {
             ep->inflight[i].used = 0;
             ep->inflight[i].cb = NULL;
             ep->inflight[i].ctx = NULL;
-            return;
+            break;
         }
     }
+    mrpc_async_unlock();
 }
 
 /*
@@ -140,28 +164,49 @@ static void inflight_remove(mrpc_endpoint *ep, uint16_t req_id)
  *
  * 端点时钟由上层用 mrpc_endpoint_set_time() 推进；时钟没推进时
  * (now - deadline) 恒为负，不会误回收。
+ *
+ * 线程安全：tick 路径与数据路径可能并发（tick 判超时 vs 数据路径收响应），
+ * 因此「查表 + 摘除」在临界区内完成，而**回调在临界区外**执行：
+ * 回调里可能重入 RPC（再取锁），持锁回调 = 自死锁。
+ *
+ * 逐条处理（而不是一次性摘掉全部）：每摘一条就放锁回调一次，
+ * 这样回调里新发的调用能立刻占用刚腾出的槽位，语义与单线程时代一致。
  */
 int mrpc_client_expire(mrpc_endpoint *ep)
 {
     int n = 0;
+
     if (ep == NULL) {
         return 0;
     }
-    for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
-        if (!ep->inflight[i].used) {
-            continue;
+    for (;;) {
+        mrpc_inflight_entry entry;
+        int found = 0;
+
+        mrpc_async_lock();
+        for (uint16_t i = 0; i < MRPC_MAX_PENDING; ++i) {
+            if (!ep->inflight[i].used) {
+                continue;
+            }
+            if ((int32_t)(ep->now_ms - ep->inflight[i].deadline_ms) < 0) {
+                continue;
+            }
+            /*
+             * 先摘除再回调：回调里可能再次发起调用，
+             * 那会占用刚腾出的槽位；先摘除才不会把它一起回收掉。
+             */
+            entry = ep->inflight[i];
+            ep->inflight[i].used = 0;
+            ep->inflight[i].cb = NULL;
+            ep->inflight[i].ctx = NULL;
+            found = 1;
+            break;
         }
-        if ((int32_t)(ep->now_ms - ep->inflight[i].deadline_ms) < 0) {
-            continue;
+        mrpc_async_unlock();
+
+        if (!found) {
+            break;
         }
-        /*
-         * 先摘除再回调：回调里可能再次发起调用，
-         * 那会占用刚腾出的槽位；先摘除才不会把它一起回收掉。
-         */
-        mrpc_inflight_entry entry = ep->inflight[i];
-        ep->inflight[i].used = 0;
-        ep->inflight[i].cb = NULL;
-        ep->inflight[i].ctx = NULL;
         n++;
 
         if (entry.cb != NULL) {
@@ -384,5 +429,12 @@ void mrpc_endpoint_set_time(mrpc_endpoint *ep, uint32_t now_ms)
     if (ep == NULL) {
         return;
     }
+    /*
+     * 端点时钟与在途表共用同一把锁（见 mrpc_endpoint_tick 的线程约束）：
+     * 异步 flight 的 deadline 由数据路径在锁内读 now_ms 算出，
+     * tick 路径在锁内读 now_ms 判超时。时钟无锁会让「判早/判晚」不可预测。
+     */
+    mrpc_async_lock();
     ep->now_ms = now_ms;
+    mrpc_async_unlock();
 }

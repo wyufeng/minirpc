@@ -67,8 +67,11 @@ static int mem_send(mrpc_link *link, const uint8_t *frame, uint16_t len)
 /*
  * 取帧视图：直接指向 rx 缓冲，不拷贝。
  * 这正是 L1 原地解码的前提——上层 pb_decode 直接读这里。
+ *
+ * 注意：这不是 vtable 成员 —— poll 被删掉后收帧责任回到移植方/测试，
+ * 链路自己把帧准备好，调用方显式取出来交给 mrpc_endpoint_on_frame()。
  */
-static int mem_recv_view(mrpc_link *link, mrpc_frame_view *out)
+static int mem_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     mem_link *ml = (mem_link *)link->user;
     if (ml->rx.len == 0) {
@@ -92,7 +95,30 @@ static void mem_view_consumed(mrpc_link *link)
     ml->rx.len = 0;
 }
 
-static const mrpc_link_ops g_mem_ops = {mem_send, mem_recv_view, mem_view_consumed, NULL};
+static const mrpc_link_ops g_mem_ops = {mem_send, mem_view_consumed, NULL};
+
+/*
+ * 一轮「取帧 → 分发 → 推进时间」。
+ *
+ * poll 被拆掉后两条路径各自显式：
+ *   - 数据路径：链路取一帧 → mrpc_endpoint_on_frame()
+ *   - 时间路径：mrpc_endpoint_tick()
+ *
+ * 返回 MRPC_OK 表示本轮处理了一帧；MRPC_ERR_TIMEOUT 表示本轮无数据。
+ */
+static int pump(mrpc_endpoint *ep, mem_link *ml, mrpc_forward_table *fwd)
+{
+    mrpc_frame_view view;
+    int rc;
+
+    memset(&view, 0, sizeof(view));
+    rc = mem_take_frame(&ml->link, &view);
+    if (rc == MRPC_OK) {
+        rc = mrpc_endpoint_on_frame(ep, fwd, &view);
+    }
+    mrpc_endpoint_tick(ep, ep->now_ms);
+    return rc;
+}
 
 /* 端点 A 的链路数据搬到端点 B 的接收队列 */
 /* 把 from 的发送队列搬到 to 的接收队列 */
@@ -327,7 +353,7 @@ static void test_forward_flow(mrpc_endpoint *master, mem_link *m_ml, mrpc_endpoi
 
     /* 从核执行 */
     transfer(s_ml, s_ml);
-    int rc2 = mrpc_endpoint_poll(slave, &fwd);
+    int rc2 = pump(slave, s_ml, &fwd);
     CHECK(rc2 == MRPC_OK, "从核分发返回 OK");
     CHECK(g_impl_setLed_on == 1, "从核执行了实现（on=true）");
     CHECK(s_ml->tx.len > 0, "从核产生响应");
@@ -337,7 +363,7 @@ static void test_forward_flow(mrpc_endpoint *master, mem_link *m_ml, mrpc_endpoi
      * 并把重映射后的帧转发回主控端点（主核自己的链路）。
      */
     transfer(s_ml, m_ml);
-    int rc3 = mrpc_endpoint_poll(master, &fwd);
+    int rc3 = pump(master, m_ml, &fwd);
     CHECK(rc3 == MRPC_OK, "主核处理响应帧");
     CHECK(mrpc_forward_lookup(&fwd, fwd_req) == 0, "映射已摘除");
 
@@ -409,7 +435,7 @@ static void test_handshake_hash_mismatch(mrpc_endpoint *a, mrpc_endpoint *b, mem
 
     /* A → B */
     transfer(a_ml, b_ml);
-    CHECK(mrpc_endpoint_poll(b, NULL) == MRPC_OK, "B 处理握手");
+    CHECK(pump(b, b_ml, NULL) == MRPC_OK, "B 处理握手");
     CHECK(b->neg.negotiated == 1, "B 已完成协商");
     CHECK(b->neg.layout_ok == 0, "哈希不一致 → 布局不可用（降级而非拒服务）");
     CHECK(mrpc_codec_select(&b->neg, 1) == MRPC_CODEC_WIRE, "降级后走 WIRE");
@@ -428,14 +454,14 @@ static void test_handshake_match(mrpc_endpoint *a, mrpc_endpoint *b, mem_link *a
 
     CHECK(mrpc_negotiation_send_hello(&a_ml->link, &g_mem_ops, &a->neg) == MRPC_OK, "A 发出握手");
     transfer(a_ml, b_ml);
-    CHECK(mrpc_endpoint_poll(b, NULL) == MRPC_OK, "B 处理握手");
+    CHECK(pump(b, b_ml, NULL) == MRPC_OK, "B 处理握手");
     CHECK(b->neg.layout_ok == 1, "哈希一致 → 布局可用");
     CHECK(mrpc_codec_select(&b->neg, 1) == MRPC_CODEC_LAYOUT, "编码选 LAYOUT");
 
     /* B 会回应一个 HELLO 给 A */
     CHECK(b_ml->tx.len > 0, "B 回了一个握手");
     transfer(b_ml, a_ml);
-    CHECK(mrpc_endpoint_poll(a, NULL) == MRPC_OK, "A 处理 B 的握手");
+    CHECK(pump(a, a_ml, NULL) == MRPC_OK, "A 处理 B 的握手");
     CHECK(a->neg.layout_ok == 1, "A 侧布局也可用");
 }
 
@@ -478,7 +504,7 @@ static void test_layout_direct(mrpc_endpoint *master, mem_link *m_ml, mrpc_endpo
     memcpy(s_ml->rx.data, frame, n);
     s_ml->rx.len = (uint16_t)n;
 
-    int rc = mrpc_endpoint_poll(slave, &fwd);
+    int rc = pump(slave, s_ml, &fwd);
     CHECK(rc == MRPC_OK, "从核分发返回 OK");
     CHECK(g_impl_setLed_on == 1, "LAYOUT 直投解码出正确的参数");
 

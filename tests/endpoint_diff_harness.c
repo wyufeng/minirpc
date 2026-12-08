@@ -339,7 +339,13 @@ static int harness_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t le
     return MRPC_OK;
 }
 
-static int harness_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 链路取帧（**不是** vtable 成员）。
+ *
+ * poll 被删掉后收帧责任回到移植方/测试：
+ * 链路自己把帧准备好，测试显式取出来交给 mrpc_endpoint_on_frame()。
+ */
+static int harness_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     test_link_t *tl = (test_link_t *)link->user;
     memset(out, 0, sizeof(*out));
@@ -352,9 +358,8 @@ static int harness_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 
 static const mrpc_link_ops HARNESS_OPS = {
     harness_send_frame,
-    harness_recv_frame_view,
-    NULL,
-    NULL
+    NULL, /* on_view_consumed：内存链路无槽位归还 */
+    NULL  /* flush_tx：无内部待发缓冲 */
 };
 
 /* ------------------------------------------------------------ 手动模式 OSAL */
@@ -469,6 +474,29 @@ static test_msg make_args(uint32_t value)
     return m;
 }
 
+/* ------------------------------------------------------------ 泵帧 */
+
+/*
+ * 一轮「取帧 → 分发 → 推进时间」。
+ *
+ * poll 被拆掉后两条路径各自显式：
+ *   - 数据路径：链路取一帧 → mrpc_endpoint_on_frame()
+ *   - 时间路径：mrpc_endpoint_tick()
+ *
+ * tick 传入端点当前时钟（测试用 mrpc_endpoint_set_time 显式拨），
+ * 因此 tick 不会改动测试设定的时间点。
+ */
+static void pump(mrpc_endpoint *ep, mrpc_link *link)
+{
+    mrpc_frame_view view;
+
+    memset(&view, 0, sizeof(view));
+    if (harness_take_frame(link, &view) == MRPC_OK) {
+        (void)mrpc_endpoint_on_frame(ep, NULL, &view);
+    }
+    mrpc_endpoint_tick(ep, ep->now_ms);
+}
+
 /* ------------------------------------------------------------ 场景 */
 
 static void case_basic(void)
@@ -481,8 +509,8 @@ static void case_basic(void)
     uint16_t rid = 0;
     mrpc_call_async(&f.client, MID_ECHO, &args, harness_cb, NULL, 1000u, &rid);
 
-    mrpc_endpoint_poll(&f.server, NULL); /* 服务端处理并回响应 */
-    mrpc_endpoint_poll(&f.client, NULL); /* 客户端收响应 → 回调 */
+    pump(&f.server, &f.server_link); /* 服务端处理并回响应 */
+    pump(&f.client, &f.client_link); /* 客户端收响应 → 回调 */
 
     printf("end\n");
 }
@@ -497,8 +525,8 @@ static void case_unknown_method(void)
     uint16_t rid = 0;
     mrpc_call_async(&f.client, MID_UNKNOWN, &args, harness_cb, NULL, 1000u, &rid);
 
-    mrpc_endpoint_poll(&f.server, NULL);
-    mrpc_endpoint_poll(&f.client, NULL);
+    pump(&f.server, &f.server_link);
+    pump(&f.client, &f.client_link);
 
     printf("end\n");
 }
@@ -513,8 +541,8 @@ static void case_decode_fail(void)
     uint16_t rid = 0;
     mrpc_call_async(&f.client, MID_DECODE_FAIL, &args, harness_cb, NULL, 1000u, &rid);
 
-    mrpc_endpoint_poll(&f.server, NULL);
-    mrpc_endpoint_poll(&f.client, NULL);
+    pump(&f.server, &f.server_link);
+    pump(&f.client, &f.client_link);
 
     printf("end\n");
 }
@@ -529,8 +557,8 @@ static void case_impl_fail(void)
     uint16_t rid = 0;
     mrpc_call_async(&f.client, MID_IMPL_FAIL, &args, harness_cb, NULL, 1000u, &rid);
 
-    mrpc_endpoint_poll(&f.server, NULL);
-    mrpc_endpoint_poll(&f.client, NULL);
+    pump(&f.server, &f.server_link);
+    pump(&f.client, &f.client_link);
 
     printf("end\n");
 }
@@ -556,9 +584,9 @@ static void case_req_mismatch(void)
                                  bogus_payload, 4u);
     pipe_push(&f.server_to_client, bogus, bn);
 
-    mrpc_endpoint_poll(&f.server, NULL); /* 服务端回真正的响应 */
-    mrpc_endpoint_poll(&f.client, NULL); /* 客户端先取到错配的那帧（应被忽略） */
-    mrpc_endpoint_poll(&f.client, NULL); /* 再取到真正的响应 → 回调 */
+    pump(&f.server, &f.server_link); /* 服务端回真正的响应 */
+    pump(&f.client, &f.client_link); /* 客户端先取到错配的那帧（应被忽略） */
+    pump(&f.client, &f.client_link); /* 再取到真正的响应 → 回调 */
 
     printf("end\n");
 }
@@ -580,11 +608,11 @@ static void case_timeout(void)
     /* 服务端取一帧但**不处理**（不回响应） */
     mrpc_frame_view view;
     memset(&view, 0, sizeof(view));
-    harness_recv_frame_view(&f.server_link, &view);
+    harness_take_frame(&f.server_link, &view);
 
     /* 客户端时钟推进过截止时刻 → poll（无数据）触发超时回调 */
     mrpc_endpoint_set_time(&f.client, 1000u);
-    mrpc_endpoint_poll(&f.client, NULL);
+    pump(&f.client, &f.client_link);
 
     /* 迟到的响应：不许产生幽灵回调 */
     uint8_t late_payload[4] = {0x99u, 0x77u, 0x66u, 0x55u};
@@ -592,7 +620,7 @@ static void case_timeout(void)
     size_t ln = mrpc_frame_build(late, sizeof(late), MID_ECHO, rid, MRPC_MSG_RESPONSE, late_payload,
                                  4u);
     pipe_push(&f.server_to_client, late, ln);
-    mrpc_endpoint_poll(&f.client, NULL);
+    pump(&f.client, &f.client_link);
 
     printf("end\n");
 }
@@ -614,10 +642,10 @@ static void case_async(void)
     uint16_t rid = 0;
     mrpc_call_async(&f.client, MID_ASYNC, &args, harness_cb, NULL, 1000u, &rid);
 
-    mrpc_endpoint_poll(&f.server, NULL); /* 服务端收下请求 → 投递异步 job，本轮不回响应 */
+    pump(&f.server, &f.server_link); /* 服务端收下请求 → 投递异步 job，本轮不回响应 */
     fake_osal_drain(&g_fake_osal);       /* 取件执行（单线程手动模式） */
-    mrpc_endpoint_poll(&f.server, NULL); /* 扫 job 池 → 回响应 */
-    mrpc_endpoint_poll(&f.client, NULL); /* 客户端收响应 → 回调 */
+    pump(&f.server, &f.server_link); /* 扫 job 池 → 回响应 */
+    pump(&f.client, &f.client_link); /* 客户端收响应 → 回调 */
 
 #if MRPC_ENABLE_ASYNC
     /*
@@ -670,7 +698,10 @@ static int stdio_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int stdio_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * stdio 取帧（**不是** vtable 成员）：poll 被删掉后收帧责任回到移植方。
+ */
+static int stdio_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     stdio_link_t *sl = (stdio_link_t *)link->user;
     uint8_t header[MRPC_FRAME_HEADER_SIZE];
@@ -704,9 +735,8 @@ static int stdio_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 
 static const mrpc_link_ops STDIO_OPS = {
     stdio_send_frame,
-    stdio_recv_frame_view,
-    NULL,
-    NULL
+    NULL, /* on_view_consumed：stdio 无槽位归还 */
+    NULL  /* flush_tx：无内部待发缓冲 */
 };
 
 static int run_server_mode(void)
@@ -723,10 +753,13 @@ static int run_server_mode(void)
 
     /* 循环：读到帧 → 分发 → 回响应，直到 stdin 关闭 */
     for (;;) {
-        int rc = mrpc_endpoint_poll(&ep, NULL);
-        if (rc == MRPC_ERR_TIMEOUT) {
+        mrpc_frame_view view;
+        int rc = stdio_take_frame(&link, &view);
+        if (rc != MRPC_OK) {
             break; /* stdin 读完 */
         }
+        (void)mrpc_endpoint_on_frame(&ep, NULL, &view);
+        mrpc_endpoint_tick(&ep, ep.now_ms);
     }
     return 0;
 }
@@ -790,7 +823,7 @@ static int run_client_mode(void)
     /* 等响应 */
     for (int i = 0; i < 200; ++i) {
         mrpc_frame_view view;
-        int prc = STDIO_OPS.recv_frame_view(&link, &view);
+        int prc = stdio_take_frame(&link, &view);
         if (prc != MRPC_OK) {
             break;
         }

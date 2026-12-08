@@ -352,7 +352,7 @@ int mrpc_impl_Motor_calibrate(minirpc_IntResult *result)
  * 不会出现"视图还没用完就被覆盖"的竞争。
  *
  * 帧视图的生命周期约定（框架要求）：
- *   recv_frame_view() 返回指向槽位内部的指针；
+ *   链路自己把帧取出来（shm_take_frame）；
  *   框架 dispatch 完成后回调 on_view_consumed()，此时才把该帧标记为已消费。
  */
 
@@ -398,7 +398,16 @@ static int shm_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int shm_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 取帧（**不是** vtable 成员）。
+ *
+ * poll 被删掉后收帧责任回到移植方：移植层自己把帧取出来，
+ * 再显式交给 mrpc_endpoint_on_frame()。
+ *
+ * 视图指向共享内存槽位内部，dispatch 期间保持有效；
+ * on_view_consumed() 负责归还槽位（pending--、tail++）。
+ */
+static int shm_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     shm_link *sl = (shm_link *)link->user;
     shm_channel *ch = sl->ch;
@@ -445,10 +454,27 @@ static void shm_on_view_consumed(mrpc_link *link)
 
 static const mrpc_link_ops g_link_ops = {
     shm_send_frame,
-    shm_recv_frame_view,
     shm_on_view_consumed,
     NULL,
 };
+
+/*
+ * 一轮「取帧 → 分发 → 推进时间」。
+ *
+ * poll 被拆掉后两条路径各自显式：
+ *   - 数据路径：移植层取一帧 → mrpc_endpoint_on_frame()
+ *   - 时间路径：mrpc_endpoint_tick()
+ */
+static void shm_pump(mrpc_endpoint *ep, mrpc_forward_table *fwd, uint32_t now_ms)
+{
+    mrpc_frame_view view;
+
+    memset(&view, 0, sizeof(view));
+    if (shm_take_frame(ep->link, &view) == MRPC_OK) {
+        (void)mrpc_endpoint_on_frame(ep, fwd, &view);
+    }
+    mrpc_endpoint_tick(ep, now_ms);
+}
 
 /* ============================================================== 全局状态 */
 
@@ -571,7 +597,7 @@ static void server_task(void *arg)
         }
 
         uint32_t s0 = esp_cpu_get_cycle_count();
-        (void)mrpc_endpoint_poll(&g_ep_server, &g_fwd);
+        shm_pump(&g_ep_server, &g_fwd, (uint32_t)millis());
         uint32_t s1 = esp_cpu_get_cycle_count();
 
         if (ctx->n_svc < E2E_TOTAL) {
@@ -624,7 +650,7 @@ static void client_task(void *arg)
             }
 
             /* 消费响应帧（走框架的 RESPONSE 分发路径，配对 req_id） */
-            (void)mrpc_endpoint_poll(&g_ep_client, NULL);
+            shm_pump(&g_ep_client, NULL, (uint32_t)millis());
 
             if (idx < E2E_TOTAL) {
                 ctx->resp_len[idx] = g_link_client.last_rx_payload_len;
@@ -692,8 +718,8 @@ static void do_handshake(void)
         }
         (void)mrpc_negotiation_send_hello(&g_link_client.base, &g_link_ops, &g_ep_client.neg);
         (void)mrpc_negotiation_send_hello(&g_link_server.base, &g_link_ops, &g_ep_server.neg);
-        (void)mrpc_endpoint_poll(&g_ep_client, NULL);
-        (void)mrpc_endpoint_poll(&g_ep_server, &g_fwd);
+        shm_pump(&g_ep_client, NULL, (uint32_t)millis());
+        shm_pump(&g_ep_server, &g_fwd, (uint32_t)millis());
     }
 }
 

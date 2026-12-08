@@ -880,53 +880,70 @@ int mrpc_dispatch(mrpc_endpoint *ep, mrpc_forward_table *fwd, const uint8_t *fra
     return mrpc_dispatch_view(ep, fwd, &view);
 }
 
-int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd)
+/*
+ * 数据路径：处理一帧收到的数据。
+ *
+ * 语义 = 旧 poll() 里的「dispatch → 归还视图」部分。
+ *
+ * 视图所有权随本次调用转移给框架：无论分发成功与否，
+ * 都必须回调 on_view_consumed —— 共享内存链路靠它释放槽位所有权。
+ * 漏掉这一句 = SHM 槽位永久泄漏（端点很快耗尽槽位）。
+ */
+int mrpc_endpoint_on_frame(mrpc_endpoint *ep, mrpc_forward_table *fwd,
+                           const mrpc_frame_view *view)
 {
-    mrpc_frame_view view;
     int rc;
 
-    if (ep == NULL || ep->ops == NULL || ep->ops->recv_frame_view == NULL) {
+    if (ep == NULL || view == NULL) {
         return MRPC_ERR_DISPATCH;
     }
 
-    memset(&view, 0, sizeof(view));
-    rc = ep->ops->recv_frame_view(ep->link, &view);
-    if (rc == MRPC_OK && view.frame != NULL && view.frame_len != 0) {
-        rc = mrpc_dispatch_view(ep, fwd, &view);
+    rc = mrpc_dispatch_view(ep, fwd, view);
 
-        /* 视图用完，归还链路资源（共享内存链路在此释放槽位） */
-        if (ep->ops->on_view_consumed != NULL) {
-            ep->ops->on_view_consumed(ep->link);
-        }
-    } else if (rc == MRPC_OK) {
-        /* 取到了「空帧」：等价于本轮没有数据 */
-        rc = MRPC_ERR_TIMEOUT;
+    if (ep->ops != NULL && ep->ops->on_view_consumed != NULL) {
+        ep->ops->on_view_consumed(ep->link);
+    }
+    return rc;
+}
+
+/*
+ * 时间路径：推进端点时钟 + 扫在途表 + 推链路待发字节 + 回收客户端超时。
+ *
+ * 顺序固定（设计契约 §5.1）：
+ *   set_time → async_scan → tx_flush → client_expire
+ *
+ * - set_time 在最前：async_scan 与 client_expire 都以 ep->now_ms 为时间基准，
+ *   时钟没先推进就会用旧时间判超时（判早了或判晚了）。
+ * - async_scan 在 tx_flush 之前：超时要先判权（回 ERROR 帧），
+ *   帧进发送队列后由 tx_flush 推出去。
+ * - client_expire 最后：它触发的完成回调可能重入 RPC，
+ *   放在最后可以让本轮该做的帧先落进发送队列。
+ *
+ * MRPC_ASYNC_TICK=0 时本函数是**空桩**：不刷新时钟、不扫在途表、
+ * 不做超时回收。API 仍然存在，移植方代码不需要条件编译。
+ */
+void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms)
+{
+#if MRPC_ASYNC_TICK
+    if (ep == NULL) {
+        return;
     }
 
+    /* 1) 推进端点时钟（框架不读系统时钟，时间由移植方给） */
+    mrpc_endpoint_set_time(ep, now_ms);
+
+    /* 2) 扫异步在途表：判超时（判权成功 → 回 ERROR 帧） */
 #if MRPC_ENABLE_ASYNC
-    /*
-     * 扫描本端点的在途表（设计契约 v1 §5.1）：判超时。
-     *
-     * **无论本轮有没有收到帧都要扫**：链路安静时已超时的请求如果不扫，
-     * 对端永远收不到错误帧。
-     */
     mrpc_async_scan(ep);
 #endif
 
-    /*
-     * 排空端点的发送队列 / 链路内部没写完的字节。
-     *
-     * worker 正常情况下会自己把响应写出去；这里处理的是
-     * 「上一轮没写完 / 发送队列当时满」的 leftovers。
-     */
+    /* 3) 排空端点发送队列 / 链路内部没写完的字节 */
     mrpc_async_tx_flush(ep);
 
-    /*
-     * 每轮 poll 结束时回收超时的客户端调用（设计契约 §2.6）。
-     *
-     * 超时回收不能只在「收到帧」时发生，否则链路安静下来后
-     * 超时的调用永远等不到回调（调用方会一直挂着）。
-     */
+    /* 4) 回收超时的客户端调用（触发 status=MRPC_ERR_TIMEOUT 的完成回调） */
     mrpc_client_expire(ep);
-    return rc;
+#else
+    (void)ep;
+    (void)now_ms;
+#endif
 }

@@ -56,6 +56,26 @@ static void pool_unlock(void)
     }
 }
 
+/*
+ * 临界区的对外（框架内部）入口。
+ *
+ * 与 pool_lock 是同一把锁：客户端在途表与异步在途表共用一把全局锁，
+ * 这样「tick 摘除条目」与「数据路径配对响应」不会互相撕裂。
+ *
+ * 锁的语义约束（调用方必须遵守）：
+ *   - 不得跨越用户回调持锁（回调里可能重入 RPC）；
+ *   - 不得持锁做阻塞式 socket 写。
+ */
+void mrpc_async_lock(void)
+{
+    pool_lock();
+}
+
+void mrpc_async_unlock(void)
+{
+    pool_unlock();
+}
+
 /* ------------------------------------------------------------ 环形队列 */
 
 /* 调用方必须持锁 */
@@ -470,10 +490,11 @@ int mrpc_async_submit(mrpc_endpoint *ep, const mrpc_method_entry *m, uint16_t me
 
     timeout_ms = (ep->async_timeout_ms > 0u) ? ep->async_timeout_ms
                                              : (uint32_t)MRPC_DEFAULT_ASYNC_TIMEOUT_MS;
-    /* 超时从入队时刻起算（2026-12-07 拍板） */
-    deadline = ep->now_ms + timeout_ms;
 
     pool_lock();
+
+    /* 超时从入队时刻起算（2026-12-07 拍板）；与 set_time 同一把锁，避免时钟撕裂 */
+    deadline = ep->now_ms + timeout_ms;
 
     if (!ep->async.alive) {
         pool_unlock();
@@ -535,20 +556,23 @@ int mrpc_async_submit(mrpc_endpoint *ep, const mrpc_method_entry *m, uint16_t me
 
 void mrpc_async_scan(mrpc_endpoint *ep)
 {
-    uint32_t now;
-
     if (ep == NULL || !g_pool.ready) {
         return;
     }
-    now = ep->now_ms;
 
     for (;;) {
         int claimed = 0;
         uint32_t token = 0;
         uint16_t method_id = 0;
         uint16_t req_id = 0;
+        uint32_t now;
 
+        /*
+         * 时钟读取必须在锁内：mrpc_endpoint_set_time() 由 tick 线程写
+         * 同一个 ep->now_ms。锁外读会与提交路径的 deadline 计算撕裂。
+         */
         pool_lock();
+        now = ep->now_ms;
         for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
             mrpc_flight_ent *f = &ep->async.flights[i];
             if (f->state == MRPC_FLIGHT_QUEUED || f->state == MRPC_FLIGHT_RUNNING) {
@@ -771,6 +795,21 @@ int mrpc_async_req_id_in_use(const mrpc_endpoint *ep, uint16_t req_id)
     (void)ep;
     (void)req_id;
     return 0;
+}
+
+/*
+ * 临界区（宏关闭时是**空操作**）。
+ *
+ * 宏关闭时框架整体是单线程用法（见 minirpc.h 的内存模型约定）：
+ * 没有异步池，也就**没有任何锁原语**（OSAL 只在异步池初始化时被注入）。
+ * 因此这里只能是空操作 —— 这不是偷懒，是「无锁可用」的事实。
+ */
+void mrpc_async_lock(void)
+{
+}
+
+void mrpc_async_unlock(void)
+{
 }
 
 /*

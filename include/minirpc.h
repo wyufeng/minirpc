@@ -105,6 +105,35 @@ extern "C" {
 #endif
 
 /*
+ * 时间驱动开关（mrpc_endpoint_tick）。
+ *
+ * poll 时代「收帧」与「判超时」捆在一个循环里，传输层被迫实现
+ * 「无数据时有界返回」的契约。现在两者拆开：
+ *   - 数据路径：mrpc_endpoint_on_frame() —— 传输层收到帧就调；
+ *   - 时间路径：mrpc_endpoint_tick()   —— 移植方周期性调（esp_timer / 任务循环）。
+ *
+ * 本宏只控制**时间路径**是否真正干活：
+ *   0：mrpc_endpoint_tick() 是**空桩** —— 不刷新端点时钟、不扫在途表、
+ *      不做超时回收。API 仍然存在，移植方代码不需要条件编译。
+ *   1：完整实现 —— 推进时钟 → 扫异步在途表 → 推链路待发字节 → 回收客户端超时。
+ *
+ * 宏矩阵（行为由两个宏共同决定）：
+ *
+ *   MRPC_ENABLE_ASYNC | MRPC_ASYNC_TICK | 行为
+ *   ------------------|-----------------|--------------------------------------
+ *   0                  | 0               | 纯同步，tick 空桩，移植方不挂
+ *   1                  | 0               | 手动模式，测试用 mrpc_async_step() 推进
+ *   1                  | 1               | 全自动，挂到 esp_timer / tick hook
+ *   0                  | 1               | 只跑 client_expire + 链路 flush，无 job 超时
+ *
+ * 注意：异步 job 的超时回收（回 ERROR 帧 + 回收槽位）属于 async_scan，
+ * 只在 MRPC_ENABLE_ASYNC=1 且 MRPC_ASYNC_TICK=1 时才发生。
+ */
+#ifndef MRPC_ASYNC_TICK
+#define MRPC_ASYNC_TICK 0
+#endif
+
+/*
  * 全局 worker 数 M：固定大小的全局 worker 池。
  *
  * 这是**并发上限**：同时真正在执行 impl 的请求数不超过 M。
@@ -647,14 +676,39 @@ int mrpc_dispatch(mrpc_endpoint *ep, mrpc_forward_table *fwd, const uint8_t *fra
 int mrpc_dispatch_view(mrpc_endpoint *ep, mrpc_forward_table *fwd, const mrpc_frame_view *view);
 
 /*
- * 从链路取一帧并分发（视图路径的标准入口）。
+ * 处理一帧收到的数据（数据路径的唯一入口）。
  *
- * 取到帧 → dispatch → 归还视图（调用链路的 on_view_consumed）。
- * 无论本轮有没有数据，最后都会扫描客户端在途表：
- * 超时条目被摘除并以 status=MRPC_ERR_TIMEOUT 触发完成回调。
- * 返回 MRPC_OK 表示已处理；MRPC_ERR_TIMEOUT 表示本轮没有数据。
+ * 语义 = 老版本「取帧 → dispatch → 归还视图」这三件事里的后两件：
+ *   1. 把视图交给 mrpc_dispatch_view() 分发；
+ *   2. **无论分发成功与否**，都回调 ep->ops->on_view_consumed(ep->link)
+ *      （若该钩子非 NULL）—— 视图所有权随本次调用转移给框架，
+ *      传输层不再负责归还（共享内存链路在此释放槽位所有权）。
+ *
+ * 本函数**不做任何时间驱动的事**：不推进时钟、不扫在途表、不回收超时。
+ * 时间驱动的事情由 mrpc_endpoint_tick() 负责。
+ *
+ * 返回码沿用 mrpc_dispatch_view()：MRPC_OK 表示已处理。
  */
-int mrpc_endpoint_poll(mrpc_endpoint *ep, mrpc_forward_table *fwd);
+int mrpc_endpoint_on_frame(mrpc_endpoint *ep, mrpc_forward_table *fwd,
+                           const mrpc_frame_view *view);
+
+/*
+ * 端点时间驱动（时间路径的唯一入口）。
+ *
+ * 内部顺序固定：set_time(now_ms) → async_scan → tx_flush → client_expire。
+ *
+ * now_ms 由移植方传入 —— 框架**不读系统时钟**
+ * （沿用「时间不进 OSAL」的决策，与 mrpc_forward_expire 同一套时间基准）。
+ *
+ * 编译期开关 MRPC_ASYNC_TICK：
+ *   0 → 本函数是**空桩**：不刷新时钟、不扫在途表、不做超时回收。
+ *   1 → 完整实现。
+ * API 在两种情况下都存在，移植方代码不需要条件编译。
+ *
+ * 线程约束：可以与数据路径（mrpc_endpoint_on_frame）并发调用 ——
+ * 框架内部对该端点的共享状态（客户端在途表、异步在途表）都做了加锁保护。
+ */
+void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
 
 /* 构造并发送一个响应帧（编码由端点协商状态与方法的 layout_capable 决定） */
 int mrpc_send_response(mrpc_endpoint *ep, uint16_t method_id, uint16_t req_id,

@@ -113,6 +113,7 @@ def add_minirpc_sources():
     """把 minirpc 的 C 源码与头文件路径接进构建。"""
     src_dirs = [
         os.path.join(ROOT, "src"),
+        os.path.join(ROOT, "ports", "bsd_socket"),
         os.path.join(env["PROJECT_DIR"], "gen"),
         os.path.join(ROOT, "build", "gen"),
         os.path.join(ROOT, "third_party", "nanopb"),
@@ -126,6 +127,7 @@ def add_minirpc_sources():
     # 头文件搜索路径（框架核心 + 生成代码 + nanopb 运行时 + 基准核心）
     for d in [
         os.path.join(ROOT, "include"),
+        os.path.join(ROOT, "ports", "bsd_socket"),
         os.path.join(env["PROJECT_DIR"], "gen"),
         os.path.join(ROOT, "build", "gen"),
         os.path.join(ROOT, "third_party", "nanopb"),

@@ -64,25 +64,12 @@ typedef struct mrpc_link_ops {
     int (*send_frame)(mrpc_link *link, const uint8_t *frame, uint16_t len);
 
     /*
-     * 取一整帧，返回指向链路内部缓冲的视图。
-     * 返回：MRPC_OK 且 out->frame_len > 0 表示取到帧；
-     *       MRPC_ERR_TIMEOUT 表示超时（无数据）；
-     *       其他为错误。
-     *
-     * **异步模式下的必要条件**（见 docs/异步job池设计契约v1.md §8）：
-     * 本函数必须**有界返回** —— 无数据时返回 MRPC_ERR_TIMEOUT，
-     * 不得无限阻塞。否则 poll 线程永远回不到「扫描在途表」那一步，
-     * 已在后台完成的异步响应会一直排队，直到下一帧到来才被发出。
-     *
-     * 这不是新增约束：MRPC_ERR_TIMEOUT 早已在契约里，只是异步化把它
-     * 从「可选」变成「异步模式下的必要条件」。
-     */
-    int (*recv_frame_view)(mrpc_link *link, mrpc_frame_view *out);
-
-    /*
      * 可选钩子：框架用完视图后回调，链路据此归还资源
      * （共享内存链路在此释放槽位所有权）。
      * 为 NULL 表示链路无需回收。
+     *
+     * 框架在 mrpc_endpoint_on_frame() 内部**无条件**调用本钩子
+     * （分发成功与否都会调用）—— 视图所有权随该次调用转移给框架。
      */
     void (*on_view_consumed)(mrpc_link *link);
 

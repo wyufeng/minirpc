@@ -74,7 +74,7 @@
 #define MRPC_C5_TCP_PORT 7788u
 #endif
 
-/* recv 超时（毫秒）：决定 poll 的空转粒度 */
+/* recv 超时（毫秒）：决定 conn 任务收帧的空转粒度 */
 #ifndef MRPC_C5_RECV_TIMEOUT_MS
 #define MRPC_C5_RECV_TIMEOUT_MS 5u
 #endif
@@ -257,54 +257,61 @@ typedef struct c5_conn {
 /*
  * 一个连接 = 一个任务 = 一个端点 = 一条链路。
  *
- * poll 循环：
- *   收帧分发 → 扫端点在途表（超时判定）→ 扫客户端在途表
+ * 收帧循环（poll 拆掉后的两条显式路径）：
+ *   数据路径：minirpc_tcp_link_recv() 取一帧 → mrpc_endpoint_on_frame() 分发
+ *   时间路径：mrpc_endpoint_tick() 推进端点时钟（异步 job 超时判定）
  *
  * 耗时方法在**全局 worker 任务**里跑（sleep 让出 CPU），
  * 判权后由 worker 自己把响应帧写出去（经端点发送队列）。
- * poll 任务不需要被谁唤醒 —— 它只负责收新请求和判超时。
+ * conn 任务不需要被谁唤醒 —— 它只负责收新请求和判超时。
  */
 static void c5_conn_task(void *arg)
 {
     c5_conn *cn = (c5_conn *)arg;
-    uint32_t last_time = 0;
 
     mrpc_endpoint_init(&cn->ep, "c5srv", &cn->link.link, minirpc_tcp_link_ops());
     mrpc_endpoint_set_async_timeout(&cn->ep, 5000u);
 
     while (g_c5_tcp_running) {
         uint32_t now = (uint32_t)millis();
+        mrpc_frame_view view;
         int rc;
 
-        /* 端点时钟要推进，否则异步 job 的超时判定不生效 */
-        if (now != last_time) {
-            mrpc_endpoint_set_time(&cn->ep, now);
-            last_time = now;
-        }
-
-        rc = mrpc_endpoint_poll(&cn->ep, NULL);
-
         /*
-         * **必须检查 poll 的返回值**，否则连接会泄漏。
+         * 时间路径先走：把端点时钟推进到当前时刻。
          *
-         * MRPC_ERR_DISPATCH = 链路层不可用（对端关闭 / socket 错误）。
-         * 此时必须退出循环，走下面的清理路径：关 socket、释放端点。
-         *
-         * v2 架构下一条连接只占 **1 个 socket**（TCP），
-         * 不再有唤醒通道的 UDP socket 对。
-         * 但泄漏的代价依然高：ESP32 的 socket 是全局有限资源
-         * （CONFIG_LWIP_MAX_SOCKETS=16），
-         * 泄漏几条后续 accept() 就会静默失败
-         * （lwIP 分配不到 socket），客户端表现为「连上了但永远没响应」。
+         * 顺序很重要：异步 flight 的 deadline = 提交时刻的 ep->now_ms + timeout，
+         * 若提交时时钟还是初值 0，下一轮 tick 就会把它判成「早就超时」→ 请求被秒杀。
          */
-        if (rc == MRPC_ERR_DISPATCH) {
+        mrpc_endpoint_tick(&cn->ep, now);
+
+        memset(&view, 0, sizeof(view));
+        rc = minirpc_tcp_link_recv(&cn->link, &view, MRPC_C5_RECV_TIMEOUT_MS);
+
+        if (rc == MRPC_OK) {
+            /* 数据路径：分发这一帧 */
+            (void)mrpc_endpoint_on_frame(&cn->ep, NULL, &view);
+        } else if (rc == MRPC_ERR_DISPATCH) {
+            /*
+             * **必须检查 recv 的返回值**，否则连接会泄漏。
+             *
+             * MRPC_ERR_DISPATCH = 链路层不可用（对端关闭 / socket 错误）。
+             * 此时必须退出循环，走下面的清理路径：关 socket、释放端点。
+             *
+             * v2 架构下一条连接只占 **1 个 socket**（TCP），
+             * 不再有唤醒通道的 UDP socket 对。
+             * 但泄漏的代价依然高：ESP32 的 socket 是全局有限资源
+             * （CONFIG_LWIP_MAX_SOCKETS=16），
+             * 泄漏几条后续 accept() 就会静默失败
+             * （lwIP 分配不到 socket），客户端表现为「连上了但永远没响应」。
+             */
             c5_log("conn closed by peer\n");
             break;
         }
 
         /*
-         * poll 的 recv 超时很短（默认 5ms），这里再让出一下 CPU。
-         * 单核上不能让 poll 任务霸占 CPU，否则 worker 任务跑不起来。
+         * recv 的超时很短（默认 5ms），这里再让出一下 CPU。
+         * 单核上不能让 conn 任务霸占 CPU，否则 worker 任务跑不起来。
          */
         vTaskDelay(1);
     }
@@ -362,7 +369,6 @@ static void c5_accept_task(void *arg)
 
         /* 链路初始化：v2 架构下只建 TCP socket，不再建 UDP 唤醒通道 */
         minirpc_tcp_link_init(&cn->link, fd);
-        cn->link.recv_timeout_ms = MRPC_C5_RECV_TIMEOUT_MS;
 
         if (xTaskCreate(c5_conn_task, "mrpc_conn", 6144, cn, 3, NULL) != pdPASS) {
             minirpc_tcp_link_close(&cn->link);

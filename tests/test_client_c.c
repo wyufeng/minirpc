@@ -291,7 +291,13 @@ static int test_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 链路取帧（**不是** vtable 成员）。
+ *
+ * poll 被删掉后收帧责任回到移植方/测试：
+ * 链路自己把帧准备好，测试显式取出来交给 mrpc_endpoint_on_frame()。
+ */
+static int test_link_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     test_link_t *tl = (test_link_t *)link->user;
     memset(out, 0, sizeof(*out));
@@ -303,9 +309,8 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
-    test_recv_frame_view,
-    NULL,
-    NULL
+    NULL, /* on_view_consumed：内存链路无槽位归还 */
+    NULL  /* flush_tx：无内部待发缓冲 */
 };
 
 /* ------------------------------------------------------------ 测试脚手架 */
@@ -335,6 +340,32 @@ static void fixture_setup(fixture *f)
 
     mrpc_endpoint_init_client(&f->client, "client", &f->client_link, &TEST_OPS, &CLIENT_CODEC);
     mrpc_endpoint_init(&f->server, "server", &f->server_link, &TEST_OPS);
+}
+
+/*
+ * 一轮「取帧 → 分发 → 推进时间」。
+ *
+ * poll 被拆掉后两条路径各自显式：
+ *   - 数据路径：链路取一帧 → mrpc_endpoint_on_frame()
+ *   - 时间路径：mrpc_endpoint_tick()
+ *
+ * tick 传入端点当前时钟（测试用 mrpc_endpoint_set_time 显式拨），
+ * 因此 tick 不会改动测试设定的时间点。
+ *
+ * 返回值沿用旧 poll 的语义：有帧被处理 → MRPC_OK；本轮无数据 → MRPC_ERR_TIMEOUT。
+ */
+static int pump(mrpc_endpoint *ep)
+{
+    mrpc_frame_view view;
+    int rc;
+
+    memset(&view, 0, sizeof(view));
+    rc = test_link_take_frame(ep->link, &view);
+    if (rc == MRPC_OK) {
+        rc = mrpc_endpoint_on_frame(ep, NULL, &view);
+    }
+    mrpc_endpoint_tick(ep, ep->now_ms);
+    return rc;
 }
 
 /* ------------------------------------------------------------ 回调记录 */
@@ -401,12 +432,12 @@ static void test_c_client_calls_c_server(void)
     CHECK(f.client_side.sent_count == 1, "应发出一帧请求，得到 %d", f.client_side.sent_count);
 
     /* 服务端处理请求 → 回响应 */
-    rc = mrpc_endpoint_poll(&f.server, NULL);
+    rc = pump(&f.server);
     CHECK(rc == MRPC_OK, "服务端 poll 应成功，得到 %d", rc);
     CHECK(f.server_side.sent_count == 1, "服务端应回一帧响应，得到 %d", f.server_side.sent_count);
 
     /* 客户端收响应 → 触发回调 */
-    rc = mrpc_endpoint_poll(&f.client, NULL);
+    rc = pump(&f.client);
     CHECK(rc == MRPC_OK, "客户端 poll 应成功，得到 %d", rc);
     CHECK(g_rec.called == 1, "回调应被调用一次，得到 %d", g_rec.called);
     CHECK(g_rec.status == MRPC_OK, "回调 status 应为 MRPC_OK，得到 %d", g_rec.status);
@@ -510,7 +541,7 @@ static void test_timeout_reclaim(void)
 
     /* 时钟推进过截止时刻 → 本轮 poll（无数据）应回收并回调 */
     mrpc_endpoint_set_time(&f.client, 1000u);
-    rc = mrpc_endpoint_poll(&f.client, NULL);
+    rc = pump(&f.client);
     CHECK(rc == MRPC_ERR_TIMEOUT, "本轮没有数据，poll 应返回超时，得到 %d", rc);
     CHECK(g_rec.called == 1, "超时应触发一次回调，得到 %d", g_rec.called);
     CHECK(g_rec.status == MRPC_ERR_TIMEOUT, "超时回调 status 应为 MRPC_ERR_TIMEOUT，得到 %d",
@@ -530,7 +561,7 @@ static void test_timeout_reclaim(void)
     CHECK(n > 0, "应能组出迟到响应帧");
     pipe_push(&f.server_to_client, frame, n);
 
-    rc = mrpc_endpoint_poll(&f.client, NULL);
+    rc = pump(&f.client);
     CHECK(rc == MRPC_OK, "客户端应能取到迟到响应，得到 %d", rc);
     CHECK(g_rec.called == 1, "迟到响应不许产生幽灵回调，回调次数得到 %d", g_rec.called);
 }
@@ -589,7 +620,7 @@ static void test_layout_direct(void)
     CHECK(memcmp(view.payload, &args, sizeof(args)) == 0, "LAYOUT 载荷应是参数结构体内存镜像");
 
     /* 服务端处理 → LAYOUT 响应 */
-    rc = mrpc_endpoint_poll(&f.server, NULL);
+    rc = pump(&f.server);
     CHECK(rc == MRPC_OK, "服务端 poll 应成功，得到 %d", rc);
     CHECK(pipe_peek_frame(&f.server_to_client, &view) == 1, "服务端应回一帧");
     CHECK(mrpc_frame_parse_header_ex(view.frame, &type, &mid, &rid, &plen, &flags) == 1,
@@ -598,7 +629,7 @@ static void test_layout_direct(void)
     CHECK(plen == (uint16_t)sizeof(test_msg), "LAYOUT 响应载荷应为 8 字节，得到 %u", (unsigned)plen);
 
     /* 客户端收到 → 解出来的值必须与 WIRE 路径一致 */
-    rc = mrpc_endpoint_poll(&f.client, NULL);
+    rc = pump(&f.client);
     CHECK(rc == MRPC_OK, "客户端 poll 应成功，得到 %d", rc);
     CHECK(g_rec.called == 1, "回调应被调用一次，得到 %d", g_rec.called);
     CHECK(g_rec.status == MRPC_OK, "回调 status 应为 MRPC_OK，得到 %d", g_rec.status);
@@ -619,8 +650,8 @@ static void test_layout_direct(void)
     CHECK((flags & MRPC_FRAME_FLAG_LAYOUT) == 0u, "未协商时请求帧不该带 LAYOUT 标志");
     CHECK(plen == 4u, "WIRE 载荷应为 4 字节，得到 %u", (unsigned)plen);
 
-    mrpc_endpoint_poll(&w.server, NULL);
-    mrpc_endpoint_poll(&w.client, NULL);
+    pump(&w.server);
+    pump(&w.client);
     CHECK(g_rec.called == 1, "WIRE 回调应被调用一次，得到 %d", g_rec.called);
     CHECK(g_rec.decoded_ok == 1, "WIRE 响应应能解码");
     CHECK(g_rec.decoded == 0x0A0B0C0Eu, "WIRE 与 LAYOUT 解出的值必须相同，得到 %u",
@@ -681,9 +712,9 @@ static void test_error_status(void)
     int rc = mrpc_call_async(&f.client, MID_FAIL, &args, client_cb, NULL, 1000u, &req_id);
     CHECK(rc == MRPC_OK, "发起调用应成功，得到 %d", rc);
 
-    mrpc_endpoint_poll(&f.server, NULL); /* 服务端执行失败 → 回 ERROR(-6) */
+    pump(&f.server); /* 服务端执行失败 → 回 ERROR(-6) */
 
-    rc = mrpc_endpoint_poll(&f.client, NULL);
+    rc = pump(&f.client);
     CHECK(rc == MRPC_OK, "客户端 poll 应成功，得到 %d", rc);
     CHECK(g_rec.called == 1, "回调应被调用一次，得到 %d", g_rec.called);
     CHECK(g_rec.status == MRPC_ERR_IMPL, "回调 status 应为 MRPC_ERR_IMPL(-6)，得到 %d", g_rec.status);

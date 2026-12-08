@@ -449,11 +449,50 @@ static const mrpc_osal_ops OSAL_OPS = {
  *
  * 用原子量：accept 线程读它，主线程在用例之间改它。
  * C5 会把它放大到 500ms —— 放大之后「响应是否仍及时」就完全取决于
- * **响应是不是 worker 自己写出去的**（没有唤醒通道，poll 醒不醒都无所谓）。
+ * **响应是不是 worker 自己写出去的**（没有唤醒通道，收帧线程醒不醒都无所谓）。
  */
-static int g_srv_recv_timeout_ms = MRPC_TCP_RECV_TIMEOUT_MS;
+#define TEST_RECV_TIMEOUT_MS 5u
 
-/* 每条连接一个处理线程：一个端点 + 一个 poll 循环 */
+static int g_srv_recv_timeout_ms = (int)TEST_RECV_TIMEOUT_MS;
+
+/* ------------------------------------------------------------ 泵帧 */
+
+/*
+ * 一轮「推进时间 → 收帧 → 分发」。
+ *
+ * poll 被拆掉后两条路径各自显式：
+ *   - 时间路径：mrpc_endpoint_tick()
+ *   - 数据路径：TCP 移植层取一帧 → mrpc_endpoint_on_frame()
+ *
+ * **顺序：tick 在前**。
+ *
+ * 端点时钟的基准必须在第一次分发**之前**就与 now_ms() 对齐：
+ * 异步 flight 的 deadline = 提交时刻的 ep->now_ms + timeout，
+ * 若提交时 ep->now_ms 还是初值 0，而真实 now_ms() 是个大数，
+ * 那么下一轮 tick 就会把这个 flight 判成「早就超时」→ 请求被秒杀。
+ *
+ * 返回值沿用旧 poll 的语义：
+ *   MRPC_OK          —— 本轮处理了一帧；
+ *   MRPC_ERR_TIMEOUT —— 本轮没有数据（超时）；
+ *   MRPC_ERR_DISPATCH—— 对端关闭或链路出错（连接应当收尾）。
+ */
+static int pump_conn(mrpc_endpoint *ep, minirpc_tcp_link *tl, uint32_t timeout_ms)
+{
+    mrpc_frame_view view;
+    int rc;
+
+    /* 时间路径：先把端点时钟推到当前时刻 */
+    mrpc_endpoint_tick(ep, now_ms());
+
+    /* 数据路径：取一帧 → 分发 */
+    rc = minirpc_tcp_link_recv(tl, &view, timeout_ms);
+    if (rc == MRPC_OK) {
+        (void)mrpc_endpoint_on_frame(ep, NULL, &view);
+    }
+    return rc;
+}
+
+/* 每条连接一个处理线程：一个端点 + 一个收帧循环 */
 typedef struct {
     int listen_fd;
     /*
@@ -488,9 +527,9 @@ static void *conn_thread_main(void *arg)
     mrpc_endpoint_set_async_timeout(&ep, 5000u);
 
     for (;;) {
-        int rc;
-        mrpc_endpoint_set_time(&ep, now_ms());
-        rc = mrpc_endpoint_poll(&ep, NULL);
+        /* 服务端连接的 recv 超时由用例控制（C5 放大它来检验响应不依赖收帧周期） */
+        uint32_t timeout_ms = (uint32_t)__atomic_load_n(&g_srv_recv_timeout_ms, __ATOMIC_ACQUIRE);
+        int rc = pump_conn(&ep, tl, timeout_ms);
         if (rc == MRPC_ERR_DISPATCH) {
             break; /* 对端关闭或链路出错 */
         }
@@ -534,8 +573,6 @@ static void *accept_thread_main(void *arg)
             free(tl);
             break;
         }
-        /* 服务端连接的 recv 超时由用例控制（C5 放大它来检验响应不依赖 poll 周期） */
-        tl->recv_timeout_ms = (uint32_t)__atomic_load_n(&g_srv_recv_timeout_ms, __ATOMIC_ACQUIRE);
         {
             pthread_t th;
             (void)__atomic_add_fetch(&g_conn_active, 1, __ATOMIC_ACQ_REL);
@@ -631,10 +668,9 @@ static void *client_thread_main(void *arg)
         }
     }
 
-    /* poll 直到回调触发或超时回收 */
+    /* 收帧直到回调触发或超时回收 */
     while (!ca->slot.done) {
-        mrpc_endpoint_set_time(&ep, now_ms());
-        (void)mrpc_endpoint_poll(&ep, NULL);
+        (void)pump_conn(&ep, &tl, TEST_RECV_TIMEOUT_MS);
     }
 
     minirpc_tcp_link_close(&tl);
@@ -764,8 +800,7 @@ static void case_multiplex_one_connection(uint16_t port)
         int done_count = 0;
         while (done_count < N) {
             int before = done_count;
-            mrpc_endpoint_set_time(&ep, now_ms());
-            (void)mrpc_endpoint_poll(&ep, NULL);
+            (void)pump_conn(&ep, &tl, TEST_RECV_TIMEOUT_MS);
             done_count = 0;
             for (int i = 0; i < N; ++i) {
                 if (slots[i].done) {
@@ -845,8 +880,7 @@ static void case_backpressure_one_connection(uint16_t port)
         int done_count = 0;
         uint32_t waited = 0;
         while (done_count < N && waited < 8000u) {
-            mrpc_endpoint_set_time(&ep, now_ms());
-            (void)mrpc_endpoint_poll(&ep, NULL);
+            (void)pump_conn(&ep, &tl, TEST_RECV_TIMEOUT_MS);
             done_count = 0;
             for (int i = 0; i < N; ++i) {
                 if (slots[i].done) {
@@ -935,8 +969,7 @@ static void case_sync_method_unchanged(uint16_t port)
     }
 
     while (!slot.done) {
-        mrpc_endpoint_set_time(&ep, now_ms());
-        (void)mrpc_endpoint_poll(&ep, NULL);
+        (void)pump_conn(&ep, &tl, TEST_RECV_TIMEOUT_MS);
     }
 
     CHECK(slot.status == MRPC_OK, "C4 同步方法调用成功");
@@ -971,7 +1004,7 @@ static void case_wake_latency(uint16_t port)
     if (minirpc_tcp_connect("127.0.0.1", port, &tl) != MRPC_OK) {
         g_fail++;
         printf("  [FAIL] C5 连接失败\n");
-        __atomic_store_n(&g_srv_recv_timeout_ms, MRPC_TCP_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_srv_recv_timeout_ms, TEST_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
         return;
     }
 
@@ -995,14 +1028,13 @@ static void case_wake_latency(uint16_t port)
             g_fail++;
             printf("  [FAIL] C5 发起请求失败：%d\n", rc);
             minirpc_tcp_link_close(&tl);
-            __atomic_store_n(&g_srv_recv_timeout_ms, MRPC_TCP_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
+            __atomic_store_n(&g_srv_recv_timeout_ms, TEST_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
             return;
         }
     }
 
     while (!slot.done) {
-        mrpc_endpoint_set_time(&ep, now_ms());
-        (void)mrpc_endpoint_poll(&ep, NULL);
+        (void)pump_conn(&ep, &tl, TEST_RECV_TIMEOUT_MS);
     }
     elapsed = now_ms() - t0;
 
@@ -1017,7 +1049,107 @@ static void case_wake_latency(uint16_t port)
     minirpc_tcp_link_close(&tl);
 
     /* 还原默认 recv 超时，免得影响后续用例 */
-    __atomic_store_n(&g_srv_recv_timeout_ms, MRPC_TCP_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_srv_recv_timeout_ms, TEST_RECV_TIMEOUT_MS, __ATOMIC_RELEASE);
+}
+
+/* ------------------------------------------------------------ C6：跨线程 tick */
+
+/*
+ * tick 独立后，移植方可以把 mrpc_endpoint_tick() 挂到独立任务 / timer 回调，
+ * 与收帧任务并发。此时 ep->now_ms 由 tick 线程写、由数据路径
+ * （mrpc_async_submit 算 deadline / mrpc_async_scan 判超时）读。
+ *
+ * 这个用例让这两条路径真正跑在不同线程上，供 TSAN 抓竞态：
+ *   - tick 线程：只调 mrpc_endpoint_tick(ep, now_ms())；
+ *   - 主线程：mrpc_call_async + 收帧 + on_frame（不碰时钟）。
+ *
+ * 修复前 mrpc_endpoint_set_time() 无锁写 now_ms，TSAN 会报数据竞争；
+ * 现在时钟读写纳入 pool_lock，本用例应零竞争。
+ */
+typedef struct {
+    mrpc_endpoint *ep;
+    int running; /* C11 原子，避免 running 本身成为假阳性 */
+} tick_thread_ctx;
+
+static void *tick_thread_main(void *arg)
+{
+    tick_thread_ctx *tc = (tick_thread_ctx *)arg;
+    while (__atomic_load_n(&tc->running, __ATOMIC_ACQUIRE)) {
+        mrpc_endpoint_tick(tc->ep, now_ms());
+        sleep_ms(1u);
+    }
+    return NULL;
+}
+
+static void case_cross_thread_tick(uint16_t port)
+{
+    minirpc_tcp_link tl;
+    mrpc_endpoint ep;
+    call_slot slot;
+    test_msg args;
+    tick_thread_ctx tc;
+    pthread_t ticker;
+
+    if (minirpc_tcp_connect("127.0.0.1", port, &tl) != MRPC_OK) {
+        g_fail++;
+        printf("  [FAIL] C6 连接失败\n");
+        return;
+    }
+
+    mrpc_endpoint_init_client(&ep, "cli-tick", &tl.link, minirpc_tcp_link_ops(), &CLIENT_CODEC);
+    mrpc_endpoint_set_async_timeout(&ep, 5000u);
+
+    memset(&slot, 0, sizeof(slot));
+    slot.ep = &ep;
+    slot.status = MRPC_ERR_TIMEOUT;
+    slot.value = 0xFFFFFFFFu;
+
+    memset(&args, 0, sizeof(args));
+    args.value = 30u; /* 30ms 耗时方法：期间 tick 线程会推进多次时钟 */
+
+    /*
+     * 先对齐一次时钟：deadline = ep->now_ms + timeout 用相对时钟算，
+     * 而 tick 线程喂的是 now_ms() 绝对时钟。不同步会让首个请求被秒判超时。
+     * 这次是初始化写（在 tick 线程启动前），不构成竞态。
+     */
+    mrpc_endpoint_set_time(&ep, now_ms());
+
+    /* 之后时钟交给独立 tick 线程推进；主线程不调 set_time，也不在 pump 里调 tick */
+    tc.ep = &ep;
+    tc.running = 1;
+    if (pthread_create(&ticker, NULL, tick_thread_main, &tc) != 0) {
+        g_fail++;
+        printf("  [FAIL] C6 tick 线程创建失败\n");
+        minirpc_tcp_link_close(&tl);
+        return;
+    }
+
+    {
+        uint16_t req_id = 0;
+        int rc = mrpc_call_async(&ep, MID_SLOW, &args, on_call_done, &slot, 5000u, &req_id);
+        CHECK(rc == MRPC_OK, "C6 跨线程 tick 下发起调用应成功，得到 %d", rc);
+    }
+
+    /* 数据路径：只收帧 + 分发；时间路径完全交给 tick 线程 */
+    {
+        uint32_t waited = 0;
+        while (!slot.done && waited < 2000u) {
+            mrpc_frame_view view;
+            if (minirpc_tcp_link_recv(&tl, &view, TEST_RECV_TIMEOUT_MS) == MRPC_OK) {
+                (void)mrpc_endpoint_on_frame(&ep, NULL, &view);
+            }
+            sleep_ms(1u);
+            waited++;
+        }
+    }
+
+    CHECK(slot.done, "C6 跨线程 tick 下调用应完成");
+    CHECK(slot.status == MRPC_OK, "C6 调用成功（不应被误判超时），status=%d", slot.status);
+    CHECK(slot.value == 30u, "C6 返回值正确（期望 30，实得 %u）", (unsigned)slot.value);
+
+    __atomic_store_n(&tc.running, 0, __ATOMIC_RELEASE);
+    pthread_join(ticker, NULL);
+    minirpc_tcp_link_close(&tl);
 }
 
 /* ------------------------------------------------------------ main */
@@ -1082,6 +1214,9 @@ int main(int argc, char **argv)
 
     printf("-- C5：响应延迟与 poll 周期无关 --\n");
     case_wake_latency(port);
+
+    printf("-- C6：跨线程 tick 与收帧并发（TSAN 竞态门禁） --\n");
+    case_cross_thread_tick(port);
 
     server_stop(&ctx);
     (void)shutdown(listen_fd, 2);

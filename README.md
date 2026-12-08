@@ -36,6 +36,7 @@
 minirpc/
 ├── include/            # 公开头文件（minirpc.h / minirpc_frame.h / minirpc_link.h / minirpc_err.h）
 ├── src/                # 运行时实现：核心分发、帧格式、链路
+├── ports/bsd_socket/   # BSD socket 移植层（TCP 链路：成帧 + 非阻塞发送）
 ├── python/minirpc/     # Python 客户端运行时（帧格式 + 客户端 + ServiceCodec 接口）
 ├── tests/              # 与 IDL 无关的框架测试（C / Python 帧格式一致性）
 ├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
@@ -157,6 +158,50 @@ use_layout = method->layout_capable
 
 布局哈希（FNV-1a 32 位）的输入是「消息字段结构 + 静态分配上限」的规范化 token，
 而非编译后的内存字节——padding 与编译器细节在跨架构下不可比。
+
+---
+
+## 运行时接口（移植方必读）
+
+框架把端点的驱动拆成**两条互不依赖的路径**，移植方自己决定节奏：
+
+```c
+/* 数据路径：移植层取到一帧后调用 */
+int  mrpc_endpoint_on_frame(mrpc_endpoint *ep, mrpc_forward_table *fwd,
+                            const mrpc_frame_view *view);
+
+/* 时间路径：移植层周期性调用（now_ms 由移植方给，框架不读系统时钟） */
+void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
+```
+
+| API | 做什么 | 不做什么 |
+|---|---|---|
+| `mrpc_endpoint_on_frame` | 分发这一帧 + **无条件**回调 `on_view_consumed`（SHM 链路靠它释放槽位） | 不刷新时钟、不扫在途表、不回收超时 |
+| `mrpc_endpoint_tick` | `set_time(now_ms)` → `async_scan` → `tx_flush` → `client_expire` | 不取帧、不分发 |
+
+链路 vtable 因此只剩三项：`send_frame` / `on_view_consumed` / `flush_tx`。
+**收帧由移植层自己做**（成帧逻辑留在传输层），框架不参与。
+
+### 编译期开关
+
+| 宏 | 默认 | 含义 |
+|---|---:|---|
+| `MRPC_ENABLE_ASYNC` | 0 | 异步 job 池是否编入 |
+| `MRPC_ASYNC_TICK` | 0 | tick 是否做超时扫描。`0` = 空桩（API 仍在，移植方代码无需条件编译）；`1` = 完整实现 |
+
+四组组合都必须能编译：
+
+| `MRPC_ENABLE_ASYNC` | `MRPC_ASYNC_TICK` | 行为 |
+|---:|---:|---|
+| 0 | 0 | 纯同步，tick 空桩，移植方不挂 |
+| 1 | 0 | 手动模式，用 `mrpc_async_step()` 推进 |
+| 1 | 1 | 全自动，tick 挂到 timer / tick hook 上 |
+| 0 | 1 | 只跑 `client_expire` + link flush，无 job 超时 |
+
+> **移植注意**：端点时钟必须在**第一次分发之前**与真实时间对齐。
+> 异步 flight 的 deadline = 提交时刻的 `ep->now_ms + timeout`；
+> 若提交时时钟还是初值 0 而真实时钟是个大数，下一轮 tick 会把它判成「早就超时」。
+> 典型写法是**先 tick、再收帧分发**。
 
 ---
 

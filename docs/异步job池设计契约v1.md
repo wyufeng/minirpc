@@ -166,7 +166,7 @@ sizeof(flight_ent)      =   16
 
 ![M=4/D=8 运行时结构](figures/job-pool-runtime-m4-d8.svg)
 
-图 1：M = 4 worker / D = 8 全局 MQ 的运行时结构。左侧为全局唯一队列（8 槽 × 280 B，含 args 内嵌），中间为固定 worker 池，右下为每端点的在途表 + tx 队列，底部为 poll 线程的入队 / 扫表 / 泵 tx 职责。
+图 1：M = 4 worker / D = 8 全局 MQ 的运行时结构。左侧为全局唯一队列（8 槽 × 280 B，含 args 内嵌），中间为固定 worker 池，右下为每端点的在途表 + tx 队列，底部为收帧线程的入队 / 扫表 / 泵 tx 职责。
 
 ```
 ┌─ 全局唯一 MQ ─ 深度 D=8 ─ payload 2240 B ────────────────────────┐
@@ -179,13 +179,23 @@ sizeof(flight_ent)      =   16
                  ▼ 取端点锁 → 判权 → 入端点 tx 队列 → 放锁 → 锁外写出
         端点 A（自带在途表 q×16 B + tx 队列）    端点 B（自带在途表 q×16 B + tx 队列）
 
-poll 线程：解析请求 → 登记在途表 → 入队（非阻塞，满则 ERROR）
+收帧线程：解析请求 → 登记在途表 → 入队（非阻塞，满则 ERROR）
           并周期扫各端点在途表判超时
 ```
 
-**poll 线程不再负责回包**。它只有两个职责：收新请求、判超时。
+**收帧线程不再负责回包**。它只有两个职责：收新请求、判超时。
 回包由 worker 判权后自己完成（经端点 tx 队列）。
 这就是为什么 UDP 唤醒通道可以被删除 —— 没有任何人需要被「叫醒」。
+
+> 2026-12-08 更新（决策九）：上文的「poll 线程」已改名为「收帧线程 + tick」。
+> poll 被拆成两个独立入口：
+> - **数据路径** `mrpc_endpoint_on_frame(ep, fwd, &view)`：移植层取到一帧后调用；
+> - **时间路径** `mrpc_endpoint_tick(ep, now_ms)`：移植层周期性调用，
+>   内部顺序 `set_time → async_scan → tx_flush → client_expire`。
+>
+> 因此「扫在途表判超时」这件事现在归 tick，周期由移植方决定；
+> `MRPC_ASYNC_TICK=0` 时 tick 是空桩（不判超时），此时必须由移植方
+> 用 `mrpc_async_step()` 手动推进（见《并行调用异步化设计.md》手动模式）。
 
 ### 3.1 队列元素不含 ret
 
@@ -227,9 +237,9 @@ poll 线程：解析请求 → 登记在途表 → 入队（非阻塞，满则 E
 
 ### 5.1 超时不可见 → 每端点在途表 + CAS 判权
 
-**问题**：FreeRTOS 队列不可遍历。poll 线程看不到"已入队但未执行"的请求，deadline 到了也不知道该超时谁。
+**问题**：FreeRTOS 队列不可遍历。收帧线程看不到"已入队但未执行"的请求，deadline 到了也不知道该超时谁。
 
-**方案**：每个端点维护一张**在途表**（`flight_ent` × q），入队时登记、worker 执行时更新、poll 线程周期扫描判超时。
+**方案**：每个端点维护一张**在途表**（`flight_ent` × q），入队时登记、worker 执行时更新、tick 周期扫描判超时。
 
 **判权**：`flight_ent.responded` 用 **check-and-set** 决定谁有权发包。
 实现上是**在端点锁内**做「读 responded → 若为 0 则置 1」，不是裸 CAS 指令 ——
@@ -237,7 +247,7 @@ poll 线程：解析请求 → 登记在途表 → 入队（非阻塞，满则 E
 在锁内做 check-and-set 与用原子 CAS 是等价的，而且不需要额外的原子操作开销。
 
 ```
-poll 线程判超时：  check-and-set(responded 0→1) 成功 → 发 ERROR，置 TIMEOUT
+tick 判超时：      check-and-set(responded 0→1) 成功 → 发 ERROR，置 TIMEOUT
 worker 执行完成：  check-and-set(responded 0→1) 成功 → 发正常响应，置 DONE
                   失败 → 对端已收到 ERROR（超时先到），**不得再发包**
 ```
@@ -262,7 +272,7 @@ check-and-set 失败的一方必须闭嘴，否则对端收到两包（正常响
 
 **问题**：`tcp_send_frame()` 原为阻塞循环 send（EWOULDBLOCK 时 `select` 等 1 ms 重试）。B 路线要 worker 在端点锁内直发响应，若对端 TCP 窗口满：
 
-1. worker 持锁死等 → poll 线程扫不到该端点在途表 → **超时检测失效**
+1. worker 持锁死等 → tick 扫不到该端点在途表 → **超时检测失效**
 2. 4 个 worker 可能全被占死 → **全局队列停摆**
 
 旧方案下这只卡死一个端点（每端点独立池）；**全局池下它是全系统级故障**。
@@ -290,7 +300,7 @@ check-and-set 失败的一方必须闭嘴，否则对端收到两包（正常响
 
 > 实测佐证（`tests/test_concurrent_tcp.c` C5 用例）：
 > 服务端 recv 超时放大到 500 ms，120 ms 的方法仍须在 <350 ms 返回 ——
-> 证明响应是 worker **自己写出去**的，不依赖 poll 周期。
+> 证明响应是 worker **自己写出去**的，不依赖收帧线程的周期。
 > 另见 §8 的 socket 账：一条连接从 3 个 socket 降到 1 个。
 
 ## 6. 拍板项
@@ -315,15 +325,17 @@ deadline_ms = 入队时刻(t_enqueue) + timeout_ms
 排队等待时间**计入**超时预算。含义：
 
 - 请求在队列里排了 400 ms，执行只用了 10 ms，timeout = 500 ms → 总耗时 410 ms < 500 ms，正常返回。
-- 请求排了 490 ms，执行到 20 ms 时总耗时 510 ms > 500 ms → poll 线程已判超时并发 ERROR；worker 执行完成后 CAS 判权失败，**不得再发包**（INV-1）。
+- 请求排了 490 ms，执行到 20 ms 时总耗时 510 ms > 500 ms → tick 已判超时并发 ERROR；worker 执行完成后 CAS 判权失败，**不得再发包**（INV-1）。
 
 实现要点：
 
 1. `mrpc_async_submit()` 在**入队前**取 `now_ms` 并算出 `deadline_ms`，写入队列元素（`mq_item.deadline_ms`）**和**在途表条目（`flight_ent.deadline_ms`），两处必须一致。
-2. poll 线程扫在途表时用 `now_ms > deadline_ms` 判超时。
+2. tick 扫在途表时用 `now_ms > deadline_ms` 判超时。
 3. 队列元素自带 deadline，worker 出队后无需回查队列即可知道自己的截止时刻。
 4. deadline 以相对毫秒数存储（`uint32_t`），避免绝对时间戳跨时钟源比较。
-5. 端点时钟由上层用 `mrpc_endpoint_set_time()` 周期刷新 —— 框架不读系统时钟，
+5. 端点时钟由上层喂进来 —— 框架不读系统时钟：
+   - 手动：`mrpc_endpoint_set_time()`；
+   - 自动：`mrpc_endpoint_tick(ep, now_ms)`（`MRPC_ASYNC_TICK=1` 时生效）。
    这样同一份框架代码在「有 RTOS 时钟」和「测试里手动喂时间」两种场景下行为一致。
 
 > 实测佐证：`tests/test_async.c` 的 **T9 用例**专门验证这一点 ——
@@ -351,9 +363,11 @@ M=4 / D=8 → 全局 12 个在途。同一端点突发请求的最坏延迟：
 | 用例 | 覆盖的不变量 |
 |---|---|
 | `tests/test_async.c`（182 项，单线程手动模式，确定性） | INV-1/2/5/6/7/8、端点配额、全局队列满、端点隔离、超时判权、槽位回收、端点关闭 |
-| `tests/test_concurrent_tcp.c`（真线程 + 真 TCP） | 真并行度、req_id 配对、payload 不串、背压、响应不依赖 poll 周期 |
+| `tests/test_concurrent_tcp.c`（真线程 + 真 TCP） | 真并行度、req_id 配对、payload 不串、背压、响应不依赖收帧周期 |
 | `tests/test_client_c.c` / `test_response_delivery.c` | 异步化不得改变既有同步语义 |
+| `tests/test_tick_semantics.c` | tick 的超时语义（TICK=1 判超时 / TICK=0 空桩不判）、`on_frame` 必须归还视图 |
 | `tools/compile.sh` 的 T15/A2 段 | 宏关闭时端点尺寸与符号的**精确**核算 |
+| `tools/compile.sh` 的宏矩阵段 | `MRPC_ENABLE_ASYNC` × `MRPC_ASYNC_TICK` 四组组合全部编译通过 |
 
 门禁含 **ASAN/UBSAN** 与 **TSAN** 复跑；TSAN 报告的数据竞争一律视为门禁失败。
 
@@ -394,7 +408,7 @@ M=4 / D=8 → 全局 12 个在途。同一端点突发请求的最坏延迟：
 
 | 维度 | 旧方案 | 新方案 |
 |---|---|---|
-| 提交路径 | `submit → OSAL post → worker → READY → poll 扫池回包` | `poll 解析 → 入队 → worker 锁内判权 → 自己写回` |
+| 提交路径 | `submit → OSAL post → worker → READY → poll 扫池回包` | `on_frame 解析 → 入队 → worker 锁内判权 → 自己写回` |
 | 发送者 | 永远是 poll 线程 | worker（判权后，经端点 tx 队列） |
 | 唤醒机制 | UDP 唤醒对（每连接 1 个 socket 对） | OSAL 计数信号量（无网络栈） |
 | 一条连接占几个 socket | **3**（TCP + UDP 唤醒对） | **1**（仅 TCP） |

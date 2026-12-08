@@ -289,7 +289,13 @@ static int test_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 链路取帧（**不是** vtable 成员）。
+ *
+ * poll 被删掉后，收帧责任回到移植方/测试：
+ * 链路自己把帧准备好，测试显式取出来交给 mrpc_endpoint_on_frame()。
+ */
+static int test_link_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     test_link_t *tl = (test_link_t *)link->user;
     memset(out, 0, sizeof(*out));
@@ -301,9 +307,8 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
-    test_recv_frame_view,
-    NULL,
-    NULL /* flush_tx：内存链路没有内部待发缓冲 */
+    NULL, /* on_view_consumed：内存链路无槽位归还 */
+    NULL  /* flush_tx：内存链路没有内部待发缓冲 */
 };
 
 /* ------------------------------------------------------------ 手动模式 OSAL */
@@ -505,6 +510,30 @@ static int flight_count_state(const fixture *f, int ep_idx, uint8_t state)
     return n;
 }
 
+/* ------------------------------------------------------------ 泵帧 */
+
+/*
+ * 一轮「收帧 → 分发 → 推进时间」。
+ *
+ * poll 被拆掉后，两条路径各自显式：
+ *   - 数据路径：链路取一帧 → mrpc_endpoint_on_frame()
+ *   - 时间路径：mrpc_endpoint_tick()
+ *
+ * tick 传的 now_ms 就是端点当前时钟（测试用 mrpc_endpoint_set_time 显式拨），
+ * 因此 tick 不会改变测试设定的时间点。
+ */
+static void pump(fixture *f, int ep_idx, mrpc_forward_table *fwd)
+{
+    test_ep *e = &f->e[ep_idx];
+    mrpc_frame_view view;
+
+    memset(&view, 0, sizeof(view));
+    if (test_link_take_frame(&e->link, &view) == MRPC_OK) {
+        (void)mrpc_endpoint_on_frame(&e->ep, fwd, &view);
+    }
+    mrpc_endpoint_tick(&e->ep, e->ep.now_ms);
+}
+
 /* ------------------------------------------------------------ T1：同步 / 异步等价 */
 
 /*
@@ -520,7 +549,7 @@ static void test_t1_equivalence(void)
     fixture_setup(&s, 1);
     impl_log_reset();
     push_request(&s, 0, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&s.e[0].ep, NULL);
+    pump(&s, 0, NULL);
     CHECK(s.e[0].side.sent_count == 1, "同步版应回一帧，得到 %d", s.e[0].side.sent_count);
     CHECK(g_impl_log_count == 1, "同步版 impl 应被调用一次，得到 %d", g_impl_log_count);
 
@@ -530,7 +559,7 @@ static void test_t1_equivalence(void)
     pool_enter_manual();
     impl_log_reset();
     push_request(&a, 0, MID_ASYNC, 7u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&a.e[0].ep, NULL);
+    pump(&a, 0, NULL);
     CHECK(a.e[0].side.sent_count == 0, "异步版本轮**不应**回帧，得到 %d", a.e[0].side.sent_count);
     CHECK(g_impl_log_count == 0, "异步版本轮 impl 不该被执行，得到 %d", g_impl_log_count);
     CHECK(mrpc_async_queue_depth() == 1u, "队列里应有一个元素，得到 %u",
@@ -563,7 +592,7 @@ static void test_t2_async_normal(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ASYNC, 11u, 0x01020304u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(g_manual_osal.post_count == 1, "入队应通知一次，得到 %d", g_manual_osal.post_count);
     CHECK(f.e[0].side.sent_count == 0, "投递当轮不应回帧，得到 %d", f.e[0].side.sent_count);
@@ -610,7 +639,7 @@ static void test_t3_non_async_method(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_SYNC, 3u, 0x11223344u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(g_manual_osal.post_count == 0, "未标记方法不该入队，得到 %d", g_manual_osal.post_count);
     CHECK(f.e[0].side.sent_count == 1, "未标记方法应同轮回帧，得到 %d", f.e[0].side.sent_count);
@@ -637,7 +666,7 @@ static void test_t4_degrade_without_pool(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ASYNC, 5u, 0x0A0B0C0Du, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(f.e[0].side.sent_count == 1, "降级路径应同轮回帧，得到 %d", f.e[0].side.sent_count);
     CHECK(g_impl_log_count == 1, "降级路径 impl 应同步执行，得到 %d", g_impl_log_count);
@@ -667,7 +696,7 @@ static void test_t5_endpoint_quota(void)
     /* 填满本端点的在途配额 */
     for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
         push_request(&f, 0, MID_ASYNC, (uint16_t)(100u + i), 0x1000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        pump(&f, 0, NULL);
     }
     CHECK(f.e[0].side.sent_count == 0, "配额未满前不应有回帧，得到 %d", f.e[0].side.sent_count);
     CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MAX_INFLIGHT, "队列深度应为 q，得到 %u",
@@ -675,7 +704,7 @@ static void test_t5_endpoint_quota(void)
 
     /* 再来一个 → 端点配额已满 */
     push_request(&f, 0, MID_ASYNC, 200u, 0x2000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(f.e[0].side.sent_count == 1, "配额超限应回一帧错误，得到 %d", f.e[0].side.sent_count);
     frame_info info;
@@ -720,7 +749,7 @@ static void test_t6_global_queue_full(void)
     for (int e = 0; e < n_ep; ++e) {
         for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
             push_request(&f, e, MID_ASYNC, rid++, 0x3000u, MRPC_MSG_REQUEST);
-            mrpc_endpoint_poll(&f.e[e].ep, NULL);
+            pump(&f, e, NULL);
         }
     }
     CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MQ_DEPTH, "全局队列应被填满，得到 %u",
@@ -731,7 +760,7 @@ static void test_t6_global_queue_full(void)
     int last = n_ep - 1;
     int before = f.e[last].side.sent_count;
     push_request(&f, last, MID_ASYNC, rid++, 0x4000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[last].ep, NULL);
+    pump(&f, last, NULL);
 
     CHECK(f.e[last].side.sent_count == before + 1, "全局队列满应回一帧错误，得到 %d",
           f.e[last].side.sent_count);
@@ -762,16 +791,16 @@ static void test_t7_endpoint_isolation(void)
     /* 端点 0 打满配额 */
     for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
         push_request(&f, 0, MID_ASYNC, (uint16_t)(300u + i), 0x5000u, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        pump(&f, 0, NULL);
     }
     /* 端点 0 再来一个 → 被拒 */
     push_request(&f, 0, MID_ASYNC, 399u, 0x5000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == 1, "端点 0 应回一帧 NO_SPACE，得到 %d", f.e[0].side.sent_count);
 
     /* 端点 1 完全不受影响 */
     push_request(&f, 1, MID_ASYNC, 400u, 0x6000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[1].ep, NULL);
+    pump(&f, 1, NULL);
     CHECK(f.e[1].side.sent_count == 0, "端点 1 不该被端点 0 拖累，得到 %d", f.e[1].side.sent_count);
     CHECK(mrpc_async_queue_depth() == (uint32_t)(MRPC_ASYNC_MAX_INFLIGHT + 1u),
           "端点 1 的请求应已入队，队列深度 %u",
@@ -794,12 +823,12 @@ static void test_t8_timeout_error_frame(void)
     mrpc_endpoint_set_async_timeout(&f.e[0].ep, 100u);
 
     push_request(&f, 0, MID_ASYNC, 41u, 0x4000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == 0, "未超时前不应回帧，得到 %d", f.e[0].side.sent_count);
 
     /* 时钟推进过截止时刻（worker 仍未执行） */
     mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(f.e[0].side.sent_count == 1, "超时必须回一帧错误，得到 %d", f.e[0].side.sent_count);
     frame_info info;
@@ -835,17 +864,17 @@ static void test_t9_timeout_from_enqueue(void)
     /* 入队时刻 t0 = 1000 */
     mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
     push_request(&f, 0, MID_ASYNC, 51u, 0x6000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(mrpc_async_queue_depth() == 1u, "请求应已入队");
 
     /* t0 + 99：还没到期 */
     mrpc_endpoint_set_time(&f.e[0].ep, 1099u);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == 0, "未到期不应回帧，得到 %d", f.e[0].side.sent_count);
 
     /* t0 + 100：到期 —— 排队等待时间计入超时预算 */
     mrpc_endpoint_set_time(&f.e[0].ep, 1100u);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == 1, "到期必须回一帧错误，得到 %d", f.e[0].side.sent_count);
 
     frame_info info;
@@ -872,11 +901,11 @@ static void test_t10_no_double_reply(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ASYNC, 61u, 0x7000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     /* 判超时 */
     mrpc_endpoint_set_time(&f.e[0].ep, 1000u);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == 1, "超时回一帧错误，得到 %d", f.e[0].side.sent_count);
 
     /* worker 迟到：取件执行 */
@@ -901,7 +930,7 @@ static void test_t11_req_id_unique(void)
     pool_enter_manual();
 
     push_request(&f, 0, MID_ASYNC, 71u, 0x7000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(flight_count_state(&f, 0, MRPC_FLIGHT_QUEUED) == 1, "在途表应有一条 QUEUED");
 
     /* 把分配游标拨到该 req_id 上：分配器必须跳过它 */
@@ -937,9 +966,9 @@ static void test_t12_req_id_pairing(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ASYNC, 81u, 0x11110000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     push_request(&f, 0, MID_ASYNC, 82u, 0x22220000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(mrpc_async_queue_depth() == 2u, "两个请求都应入队");
 
     CHECK(mrpc_async_step() == 1, "step 应执行一个");
@@ -977,7 +1006,7 @@ static void test_t13_oneway_not_async(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ONEWAY, 91u, 0x9000u, MRPC_MSG_ONEWAY);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
 
     CHECK(g_manual_osal.post_count == 0, "ONEWAY 不该入队，得到 %d", g_manual_osal.post_count);
     CHECK(g_impl_log_count == 1, "ONEWAY 的 impl 应同步执行，得到 %d", g_impl_log_count);
@@ -996,7 +1025,7 @@ static void test_t14_impl_error_code(void)
     pool_enter_manual();
 
     push_request(&f, 0, MID_AFAIL, 101u, 0xA000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(mrpc_async_queue_depth() == 1u, "请求应已入队");
 
     mrpc_async_step();
@@ -1054,7 +1083,7 @@ static void test_t15_forward_unchanged(void)
 
     impl_log_reset();
     push_request(&f, 0, MID_FWD, 111u, 0xB000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, &fwd);
+    pump(&f, 0, &fwd);
 
     /* 转发路径与异步无关：不应入队，也不应本地执行 */
     CHECK(g_manual_osal.post_count == 0, "转发请求不该入队，得到 %d", g_manual_osal.post_count);
@@ -1096,14 +1125,14 @@ static void test_t16_endpoint_close(void)
     impl_log_reset();
 
     push_request(&f, 0, MID_ASYNC, 121u, 0xC000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(mrpc_async_endpoint_pending(&f.e[0].ep) == 1u, "端点应有一条未收敛");
 
     mrpc_async_endpoint_close(&f.e[0].ep);
 
     /* 已关闭的端点不再接受新提交 */
     push_request(&f, 0, MID_ASYNC, 122u, 0xC001u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(mrpc_async_queue_depth() == 1u, "已关闭端点的请求不该再入队，得到 %u",
           (unsigned)mrpc_async_queue_depth());
 
@@ -1167,7 +1196,7 @@ static void test_t18_frame_integrity(void)
     /* 第一批：填满本端点的在途配额 */
     for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
         push_request(&f, 0, MID_ASYNC, (uint16_t)(140u + i), 0xD000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        pump(&f, 0, NULL);
     }
     CHECK(mrpc_async_queue_depth() == (uint32_t)MRPC_ASYNC_MAX_INFLIGHT, "第一批应全部入队，得到 %u",
           (unsigned)mrpc_async_queue_depth());
@@ -1179,7 +1208,7 @@ static void test_t18_frame_integrity(void)
     /* 第二批：槽位已回收，可以再投 */
     for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
         push_request(&f, 0, MID_ASYNC, (uint16_t)(150u + i), 0xE000u + i, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        pump(&f, 0, NULL);
     }
     for (uint16_t i = 0; i < (uint16_t)MRPC_ASYNC_MAX_INFLIGHT; ++i) {
         CHECK(mrpc_async_step() == 1, "第 %u 次 step 应执行一个元素", (unsigned)i);
@@ -1227,14 +1256,14 @@ static void test_t19_slot_recycle(void)
     uint16_t rid = 200;
     for (int i = 0; i < total; ++i) {
         push_request(&f, 0, MID_ASYNC, rid++, 0xE000u, MRPC_MSG_REQUEST);
-        mrpc_endpoint_poll(&f.e[0].ep, NULL);
+        pump(&f, 0, NULL);
         CHECK(mrpc_async_step() == 1, "第 %d 次 step 应执行一个元素", i);
     }
     CHECK(f.e[0].side.sent_count == total, "应回 %d 帧响应，得到 %d", total, f.e[0].side.sent_count);
 
     /* 槽位必须能被复用：再投一个仍要被接受 */
     push_request(&f, 0, MID_ASYNC, rid, 0xE000u, MRPC_MSG_REQUEST);
-    mrpc_endpoint_poll(&f.e[0].ep, NULL);
+    pump(&f, 0, NULL);
     CHECK(f.e[0].side.sent_count == total, "新请求不该被背压，得到 %d", f.e[0].side.sent_count);
     CHECK(mrpc_async_queue_depth() == 1u, "新请求应已入队，得到 %u",
           (unsigned)mrpc_async_queue_depth());

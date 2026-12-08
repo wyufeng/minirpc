@@ -1,17 +1,17 @@
 /*
- * minirpc - TCP 链路实现
+ * minirpc - TCP 链路实现（BSD socket 移植层）
  *
- * 见 include/minirpc_tcp_link.h 的设计说明。
+ * 见 ports/bsd_socket/minirpc_tcp_link.h 的设计说明。
  *
  * 四条硬约束（改动时不要碰）：
- *   1. recv_frame_view 必须**有界返回**：无数据时返回 MRPC_ERR_TIMEOUT，
- *      不得无限阻塞（异步路径的必要条件，见设计契约 §8）。
- *   2. 返回的视图必须指向链路自有的稳定缓冲（frame_buf），
+ *   1. 返回的视图必须指向链路自有的稳定缓冲（frame_buf），
  *      不能指向解析器内部 —— 解析器的已交付区会被下一次 feed 丢弃。
- *   3. 不得把 socket 的 EAGAIN/EWOULDBLOCK 当成错误帧处理：
+ *   2. 不得把 socket 的 EAGAIN/EWOULDBLOCK 当成错误帧处理：
  *      「暂时没数据」与「链路坏了」是两回事。
- *   4. **发送不得阻塞**：一次 send() 写不完就把剩下的留在 txbuf 里，
+ *   3. **发送不得阻塞**：一次 send() 写不完就把剩下的留在 txbuf 里，
  *      绝不 select 等可写 —— 在全局 worker 池下，阻塞写会拖死整个系统。
+ *   4. **框架不参与收帧**：本文件只把字节流拼成一帧，
+ *      分发由应用调 mrpc_endpoint_on_frame() 完成。
  */
 
 #include "minirpc_tcp_link.h"
@@ -193,7 +193,7 @@ int minirpc_tcp_connect(const char *host, uint16_t port, minirpc_tcp_link *tl)
  * 把链路内部发送缓冲里的待发字节推出去（非阻塞）。
  *
  * 只调一次 send，能写多少写多少；EWOULDBLOCK 就停下，剩下的留着。
- * **绝不 select 等可写** —— 那会把 worker 卡死（见文件头约束 4）。
+ * **绝不 select 等可写** —— 那会把 worker 卡死（见文件头约束 3）。
  */
 static int tcp_flush_tx(minirpc_tcp_link *tl)
 {
@@ -249,7 +249,7 @@ int minirpc_tcp_link_flush_tx(minirpc_tcp_link *tl)
  *   - 剩下的字节留在 txbuf 里，由 flush_tx() 在后续轮次推。
  *
  * 返回 MRPC_ERR_NO_SPACE 表示 txbuf 装不下（对端根本不在读），
- * 调用方据此决定丢弃或重试 —— 框架的上层绝不会因此阻塞 worker。
+ * 调用方据此决定丢弃还是重试 —— 框架的上层绝不会因此阻塞 worker。
  */
 static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
 {
@@ -303,24 +303,28 @@ static int tcp_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
  *
  * 返回：1 = 数据可读；0 = 超时；-1 = 出错。
  *
- * 没有「唤醒通道」了：响应由 worker 自己写出去，poll 线程不需要被叫醒。
+ * timeout_ms == MRPC_TCP_RECV_BLOCK 表示无限等待（timeval 传 NULL）。
  */
 static int wait_readable(int fd, uint32_t timeout_ms)
 {
     fd_set rfds;
     struct timeval tv;
+    struct timeval *tvp = NULL;
     int rc;
 
     FD_ZERO(&rfds);
     FD_SET(fd, &rfds);
 
-    tv.tv_sec = (long)(timeout_ms / 1000u);
-    tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+    if (timeout_ms != MRPC_TCP_RECV_BLOCK) {
+        tv.tv_sec = (long)(timeout_ms / 1000u);
+        tv.tv_usec = (long)((timeout_ms % 1000u) * 1000u);
+        tvp = &tv;
+    }
 
 #if defined(_WIN32) || defined(_WIN64)
-    rc = select(0, &rfds, NULL, NULL, &tv);
+    rc = select(0, &rfds, NULL, NULL, tvp);
 #else
-    rc = select(fd + 1, &rfds, NULL, NULL, &tv);
+    rc = select(fd + 1, &rfds, NULL, NULL, tvp);
 #endif
     if (rc < 0) {
         return -1;
@@ -368,10 +372,20 @@ static int tcp_take_delivered(minirpc_tcp_link *tl, mrpc_frame_view *out)
     return MRPC_OK;
 }
 
-static int tcp_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 取一整帧（移植层 API）。
+ *
+ * timeout_ms：
+ *   MRPC_TCP_RECV_BLOCK —— 一直阻塞到有数据；
+ *   >0                —— 最多等这么久，超时返回 MRPC_ERR_TIMEOUT。
+ *
+ * 返回值见头文件注释。
+ */
+int minirpc_tcp_link_recv(minirpc_tcp_link *tl, mrpc_frame_view *out, uint32_t timeout_ms)
 {
-    minirpc_tcp_link *tl = (minirpc_tcp_link *)link->user;
     uint8_t chunk[512];
+    uint32_t waited = 0;
+    int blocked = (timeout_ms == MRPC_TCP_RECV_BLOCK);
 
     if (tl == NULL || out == NULL) {
         return MRPC_ERR_DISPATCH;
@@ -401,18 +415,33 @@ static int tcp_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
         /*
          * 步骤 2：缓冲里没有完整帧，去 socket 取数据。
          *
-         * 先等可读（有界！），再 recv。
-         * 直接 recv 在非阻塞 socket 上会立刻返回 EWOULDBLOCK，
-         * 那会导致忙等把 CPU 烧满。
+         * 先等可读，再 recv。直接 recv 在非阻塞 socket 上会立刻返回
+         * EWOULDBLOCK，那会导致忙等把 CPU 烧满。
          */
         {
-            int wr = wait_readable(tl->fd, tl->recv_timeout_ms);
+            uint32_t slice = 0u;
+            int wr;
+
+            if (blocked) {
+                slice = MRPC_TCP_RECV_BLOCK;
+            } else {
+                /* 把整体超时切成小片：半包时能及时重新检查解析器缓冲 */
+                slice = (timeout_ms > 20u) ? 20u : timeout_ms;
+                if (waited >= timeout_ms) {
+                    return MRPC_ERR_TIMEOUT;
+                }
+            }
+
+            wr = wait_readable(tl->fd, slice);
             if (wr < 0) {
                 return MRPC_ERR_DISPATCH;
             }
             if (wr == 0) {
-                /* 超时：链路安静。按契约返回 TIMEOUT，poll 会继续扫在途表。 */
-                return MRPC_ERR_TIMEOUT;
+                if (blocked) {
+                    continue; /* 理论上到不了这里（无限等待） */
+                }
+                waited += slice;
+                continue;
             }
         }
 
@@ -478,7 +507,6 @@ static int tcp_link_flush_tx(mrpc_link *link)
 
 static const mrpc_link_ops TCP_LINK_OPS = {
     tcp_send_frame,
-    tcp_recv_frame_view,
     tcp_on_view_consumed,
     tcp_link_flush_tx
 };
@@ -496,7 +524,6 @@ void minirpc_tcp_link_init(minirpc_tcp_link *tl, int fd)
     memset(tl, 0, sizeof(*tl));
     tl->link.user = tl;
     tl->fd = fd;
-    tl->recv_timeout_ms = MRPC_TCP_RECV_TIMEOUT_MS;
     mrpc_frame_parser_init(&tl->parser);
 }
 

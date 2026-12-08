@@ -154,7 +154,10 @@ static int test_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
+/*
+ * 链路取帧（**不是** vtable 成员）：poll 被删掉后收帧责任回到测试。
+ */
+static int test_link_take_frame(mrpc_link *link, mrpc_frame_view *out)
 {
     test_link_t *tl = (test_link_t *)link->user;
     pipe_t *p = tl->rx;
@@ -189,9 +192,8 @@ static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
 
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
-    test_recv_frame_view,
-    NULL,
-    NULL
+    NULL, /* on_view_consumed：内存链路无槽位归还 */
+    NULL  /* flush_tx：无内部待发缓冲 */
 };
 
 /* ------------------------------------------------------------ 假 OSAL */
@@ -276,8 +278,15 @@ int main(void)
     }
 
     g_impl_called = 0;
-    int rc = mrpc_endpoint_poll(&ep, NULL);
-    CHECK(rc == MRPC_OK, "poll 应处理掉请求，得到 %d", rc);
+    mrpc_frame_view view;
+    memset(&view, 0, sizeof(view));
+    int rc = test_link_take_frame(&link, &view);
+    CHECK(rc == MRPC_OK, "取帧应成功，得到 %d", rc);
+    if (rc == MRPC_OK) {
+        rc = mrpc_endpoint_on_frame(&ep, NULL, &view);
+    }
+    CHECK(rc == MRPC_OK, "on_frame 应处理掉请求，得到 %d", rc);
+    mrpc_endpoint_tick(&ep, ep.now_ms);
     CHECK(g_impl_called == 1, "宏关闭时 async 方法应同步执行，得到 %d", g_impl_called);
     CHECK(side.sent_count == 1, "宏关闭时应同轮回一帧，得到 %d", side.sent_count);
 

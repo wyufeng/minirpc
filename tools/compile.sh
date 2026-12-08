@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 mkdir -p build
 
-INC="-Iinclude -Isrc -Ibench/esp32-c5/gen -Ibuild/gen -Ithird_party/nanopb"
+INC="-Iinclude -Isrc -Iports/bsd_socket -Ibench/esp32-c5/gen -Ibuild/gen -Ithird_party/nanopb"
 OPT="-std=c99 -O2 -Wall -Wextra -Wno-unused-parameter"
 
 # nanopb 运行时单独编译，避免第三方代码的告警淹没自有代码的告警
@@ -65,11 +65,12 @@ echo "-- 编译 frame_diff_harness（C↔Python 帧解析器差分） --"
 gcc $OPT $INC -o build/frame_diff_harness tests/frame_diff_harness.c src/minirpc_frame.c
 
 echo "-- 编译 test_client_c（客户端方向回归） --"
-gcc $OPT $INC -o build/test_client_c tests/test_client_c.c \
+gcc $OPT $INC -DMRPC_ASYNC_TICK=1 -o build/test_client_c tests/test_client_c.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 endpoint_diff_harness（C↔Python 端点语义差分） --"
-gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/endpoint_diff_harness tests/endpoint_diff_harness.c \
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 -o build/endpoint_diff_harness \
+    tests/endpoint_diff_harness.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 # ---------------------------------------------------------------- 异步并行
@@ -80,7 +81,7 @@ gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/endpoint_diff_harness tests/endpoin
 #
 # 两个方向都要有门禁：开与关都得对。
 echo "-- 编译 test_async（并行调用异步化：设计契约 §9.2 T1–T15） --"
-gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_async tests/test_async.c \
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 -o build/test_async tests/test_async.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 test_async_macro_off（宏关闭时的行为与尺寸自检：T15 / A2） --"
@@ -89,13 +90,43 @@ gcc $OPT $INC -DMRPC_ENABLE_ASYNC=0 -o build/test_async_macro_off tests/test_asy
 
 # 宏开启后，既有回归用例的行为必须**完全不变**（A2 / A3）
 echo "-- 编译 test_client_c_async（宏开启下的客户端回归） --"
-gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_client_c_async tests/test_client_c.c \
+gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 -o build/test_client_c_async tests/test_client_c.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
 
 echo "-- 编译 test_response_delivery_async（宏开启下的响应投递回归） --"
 gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_response_delivery_async \
     tests/test_response_delivery.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+echo "-- 编译 test_tick_semantics（TICK=1：tick 判超时 / TICK=0：空桩不判） --"
+gcc $OPT $INC -DMRPC_ASYNC_TICK=1 -o build/test_tick_semantics tests/test_tick_semantics.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+gcc $OPT $INC -DMRPC_ASYNC_TICK=0 -o build/test_tick_semantics_stub tests/test_tick_semantics.c \
+    src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+
+# ---------------------------------------------------------------- 宏矩阵（4 组）
+#
+# MRPC_ENABLE_ASYNC × MRPC_ASYNC_TICK 的四种组合都必须能编译通过：
+#
+#   ASYNC | TICK | 行为
+#   ------+------+-------------------------------------
+#     0   |  0   | 纯同步，tick 空桩，移植方不挂
+#     1   |  0   | 手动模式，测试用 mrpc_async_step() 推进
+#     1   |  1   | 全自动，tick 挂在 timer / tick hook 上
+#     0   |  1   | 只跑 client_expire + link flush，无 job 超时
+#
+# 宏关时 API 仍然存在（只是不生效），因此移植方代码不需要条件编译。
+echo
+echo "===== 宏矩阵编译（ASYNC × TICK 共 4 组） ====="
+for combo in "0 0" "1 0" "1 1" "0 1"; do
+    set -- $combo
+    A=$1
+    T=$2
+    gcc $OPT $INC -DMRPC_ENABLE_ASYNC=$A -DMRPC_ASYNC_TICK=$T \
+        -o "build/matrix_a${A}_t${T}" tests/test_tick_semantics.c \
+        src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
+    echo "   ASYNC=$A TICK=$T 编译通过 ✓"
+done
 
 # ---------------------------------------------------------------- 真实并发回归
 #
@@ -111,10 +142,10 @@ gcc $OPT $INC -DMRPC_ENABLE_ASYNC=1 -o build/test_response_delivery_async \
 # v2 架构下只有一种形态：**全局 MQ + 固定 worker 池**。
 # 适配层只提供「起 N 个常驻 worker」+「通知/等待」，没有 perjob 模式了。
 echo "-- 编译 test_concurrent_tcp（真实并发：真线程 + 真 TCP） --"
-gcc $OPT $INC -pthread -DMRPC_ENABLE_ASYNC=1 -o build/test_concurrent_tcp \
+gcc $OPT $INC -pthread -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 -o build/test_concurrent_tcp \
     tests/test_concurrent_tcp.c \
     src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
-    src/minirpc_tcp_link.c
+    ports/bsd_socket/minirpc_tcp_link.c
 
 echo
 echo "===== test_core ====="
@@ -157,6 +188,11 @@ echo
 echo "===== 宏开启下的既有回归（A2 / A3：行为不得漂移） ====="
 ./build/test_client_c_async
 ./build/test_response_delivery_async
+
+echo
+echo "===== tick 语义回归（TICK=1 判超时 / TICK=0 空桩不判） ====="
+./build/test_tick_semantics
+./build/test_tick_semantics_stub
 
 echo
 echo "===== 真实并发回归（真线程 + 真 TCP：并行度 / req_id 配对 / payload 不串） ====="
@@ -215,7 +251,7 @@ echo "   宏关闭：$OFF_SIZE = 前缀 $ASYNC_OFFSET + 对齐 padding $PAD ✓�
 # 公共 API 桩（tx_send / flush / req_id_in_use / pool_* / step / endpoint_*）
 # 是必须保留的 —— 它们让上层移植代码不需要条件编译。
 IMPL_SYMS=$(nm build/test_async_macro_off | grep -o 'mrpc_async_[a-z_]*' | sort -u \
-    | grep -v -x -E 'mrpc_async_tx_send|mrpc_async_tx_flush|mrpc_async_req_id_in_use|mrpc_async_pool_init|mrpc_async_pool_shutdown|mrpc_async_pool_ready|mrpc_async_step|mrpc_async_queue_depth|mrpc_async_queue_capacity|mrpc_async_endpoint_pending|mrpc_async_endpoint_close' || true)
+    | grep -v -x -E 'mrpc_async_tx_send|mrpc_async_tx_flush|mrpc_async_req_id_in_use|mrpc_async_pool_init|mrpc_async_pool_shutdown|mrpc_async_pool_ready|mrpc_async_step|mrpc_async_queue_depth|mrpc_async_queue_capacity|mrpc_async_endpoint_pending|mrpc_async_endpoint_close|mrpc_async_lock|mrpc_async_unlock' || true)
 if [ -n "$IMPL_SYMS" ]; then
     echo "[FAIL] 宏关闭的产物里出现了异步实现的符号：" >&2
     echo "$IMPL_SYMS" >&2
@@ -299,14 +335,14 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
     echo "-- 差分测试 (ASAN) --"
     "$PYTHON_BIN" tests/test_frame_diff.py --harness "$ROOT/build/frame_diff_harness_asan"
 
-    gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_client_c_asan \
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ASYNC_TICK=1 -o build/test_client_c_asan \
         tests/test_client_c.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c src/minirpc_frame.c \
         src/minirpc_link.c
     echo "-- test_client_c (ASAN) --"
     ./build/test_client_c_asan
 
     # 异步路径有跨线程共享内存（job 缓冲），越界写必须被 ASAN 抓住
-    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 \
         -o build/test_async_asan tests/test_async.c src/minirpc.c $ASYNC_SRC src/minirpc_client.c \
         src/minirpc_frame.c src/minirpc_link.c
     echo "-- test_async (ASAN) --"
@@ -320,12 +356,14 @@ if gcc $OPT -g -fsanitize=address,undefined $INC -o build/test_frame_asan \
 
     # 真实并发用例有跨线程共享内存（job 缓冲）+ socket 缓冲，越界写必须被 ASAN 抓住
     gcc $OPT -g -fsanitize=address,undefined $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
+        -DMRPC_ASYNC_TICK=1 \
         -o build/test_concurrent_tcp_asan tests/test_concurrent_tcp.c src/minirpc.c $ASYNC_SRC \
-        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c src/minirpc_tcp_link.c
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
+        ports/bsd_socket/minirpc_tcp_link.c
     echo "-- test_concurrent_tcp (ASAN) --"
     ./build/test_concurrent_tcp_asan
 
-    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 \
+    gcc $OPT -g -fsanitize=address,undefined $INC -DMRPC_ENABLE_ASYNC=1 -DMRPC_ASYNC_TICK=1 \
         -o build/endpoint_diff_harness_asan tests/endpoint_diff_harness.c src/minirpc.c $ASYNC_SRC \
         src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c
     echo "-- 端点语义差分 (ASAN) --"
@@ -345,9 +383,11 @@ fi
 # 换个核数或换个调度时序就会变成响应错配。
 echo
 echo "===== TSAN 复跑（真实并发用例：数据竞争必须为 0） ====="
-if gcc $OPT -g -O1 -fsanitize=thread $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
+    if gcc $OPT -g -O1 -fsanitize=thread $INC -pthread -DMRPC_ENABLE_ASYNC=1 \
+        -DMRPC_ASYNC_TICK=1 \
         -o build/test_concurrent_tcp_tsan tests/test_concurrent_tcp.c src/minirpc.c $ASYNC_SRC \
-        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c src/minirpc_tcp_link.c \
+        src/minirpc_client.c src/minirpc_frame.c src/minirpc_link.c \
+        ports/bsd_socket/minirpc_tcp_link.c \
         2>build/tsan_probe.log; then
     # WSL 下 TSAN 需要关掉 ASLR 才能稳定运行（否则报 "unexpected memory mapping"）
     TSAN_RC=0

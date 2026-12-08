@@ -168,18 +168,10 @@ static int test_send_frame(mrpc_link *link, const uint8_t *frame, uint16_t len)
     return MRPC_OK;
 }
 
-static int test_recv_frame_view(mrpc_link *link, mrpc_frame_view *out)
-{
-    (void)link;
-    memset(out, 0, sizeof(*out));
-    return MRPC_ERR_TIMEOUT;
-}
-
 static const mrpc_link_ops TEST_OPS = {
     test_send_frame,
-    test_recv_frame_view,
-    NULL,
-    NULL
+    NULL, /* on_view_consumed：内存链路无槽位归还 */
+    NULL  /* flush_tx：无内部待发缓冲 */
 };
 
 /* 从收到的帧里取出错误码（ERROR 帧的 payload 前 2 字节，小端有符号） */
