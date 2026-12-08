@@ -4,7 +4,7 @@
 
 自研的重点不在通信本身，而在 **IDL → 多语言 stub 的生成链** 与 **RPC 运行时**：
 帧格式与编解码交给成熟方案（protobuf 线格式 + [nanopb](https://jpa.kapsi.fi/nanopb/)），
-框架层负责方法分发、请求路由、转发、编码协商与零拷贝直投。
+框架层负责方法分发、请求路由、转发、编码协商、并发执行与零拷贝直投。
 
 - **语言**：C（固件侧）+ Python（上位机侧）
 - **传输**：链路抽象定在「帧级」，串口 / TCP / 共享内存同构可插
@@ -18,12 +18,13 @@
 | 能力 | 说明 |
 |---|---|
 | 帧格式统一 | 12 字节帧头 + CRC16（覆盖 magic + len），杜绝 magic 误命中导致的流错位 |
-| 链路抽象 | 传输层只负责「收发整帧」，帧同步/CRC/槽位所有权下沉到各链路内部 |
+| 链路抽象 | 传输层只负责「收发整帧」，帧同步 / CRC / 槽位所有权下沉到各链路内部 |
+| 双向 RPC | 同一端点可同时扮演客户端与服务端，req_id 空间端点内唯一 |
+| 服务端推送 | 服务端可主动向客户端推送数据，方向位消歧，不触发对端本地实现 |
 | 转发路由 | 主核可作为从核的转发代理，`mrpc_forward_table` 维护 client↔target 映射 |
 | 编码协商 | 6 字节 HELLO 握手协商能力位与布局哈希，哈希不一致自动降级 WIRE 而非拒服务 |
 | 零拷贝直投 | 同架构同 ABI 下，nanopb 生成的定长 POD 结构体可按内存布局直接投递，省一次序列化 |
 | 原地解码 | `mrpc_dispatch_view` 直接在链路缓冲上 `pb_decode`，省一次 memcpy |
-| 芯片实测 | ESP32-C5 实测：LAYOUT 服务端热路径 **20.55×**，端到端 RTT **-24%**、p99 **-28%**（见下） |
 | 异步并行 | 可选 job 池（`MRPC_ENABLE_ASYNC`）：多 worker 后台执行慢方法，**净增 2272 B RAM / 2372 B Flash**，宏关时零占用 |
 | 跨语言一致 | C(nanopb) 与 Python(protobuf) 的字节级一致性由测试向量强制保证 |
 | 代码生成 | `.proto` 单一声明源，protoc + nanopb 插件 + 自研 descriptor 驱动生成器产出 C / Python stub |
@@ -34,11 +35,12 @@
 
 ```
 minirpc/
-├── include/            # 公开头文件（minirpc.h / minirpc_frame.h / minirpc_link.h / minirpc_err.h）
-├── src/                # 运行时实现：核心分发、帧格式、链路
+├── include/            # 公开头文件（minirpc.h / minirpc_frame.h / minirpc_link.h /
+│                       #   minirpc_client.h / minirpc_osal.h / minirpc_err.h）
+├── src/                # 运行时实现：核心分发、帧格式、链路、异步 job 池
 ├── ports/bsd_socket/   # BSD socket 移植层（TCP 链路：成帧 + 非阻塞发送）
-├── python/minirpc/     # Python 客户端运行时（帧格式 + 客户端 + ServiceCodec 接口）
-├── tests/              # 与 IDL 无关的框架测试（C / Python 帧格式一致性）
+├── python/minirpc/     # Python 运行时（帧格式 + 客户端 + 服务端 + ServiceCodec 接口）
+├── tests/              # 与 IDL 无关的框架测试（C / Python 帧格式与端点一致性）
 ├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
 │   ├── idl/                #   IDL 唯一来源（C 侧实测用的接口定义）
 │   │   ├── minirpc.proto     #     消息与服务定义（protobuf 自定义 option 分配 method_id）
@@ -49,14 +51,15 @@ minirpc/
 │   ├── bench/              #   编解码基准核心（平台无关）
 │   ├── tests/              #   依赖 IDL 的测试（核心运行时 / WIRE 一致性 / Python 端到端）
 │   ├── src/                #   基准与双任务端到端主程序
-│   └── scripts/            #   pre_build.py（编译前代码生成）/ capture.py（串口采集）
+│   ├── scripts/            #   代码生成与联调脚本（见下）
+│   └── results/            #   实测原始采集数据
 ├── third_party/nanopb/ # vendored nanopb 0.4.9.3 运行时（含生成器）
 ├── tools/              # build.sh / compile.sh / gen.py
 └── docs/               # 架构设计与实测报告
 ```
 
 **框架与测试工程的分界**：仓库根目录的 `include/` `src/` `python/minirpc/` `tools/`
-是框架本体，**不包含任何 IDL 痕迹**。IDL 与其一切派生产物（ nanopb 绑定、C 方法表、
+是框架本体，**不包含任何 IDL 痕迹**。IDL 与其一切派生产物（nanopb 绑定、C 方法表、
 Python 类型函数）都随实测工程放在 `bench/esp32-c5/` 下。两侧通过
 `minirpc.codec.ServiceCodec` 接口交互，框架不 import 生成代码，生成代码也不 import 框架。
 
@@ -133,9 +136,9 @@ int mrpc_impl_Device_getInfo(minirpc_DeviceInfo *result)
 # Python 侧
 from minirpc.client import RpcClient
 
-client = RpcClient(link)                    # link 需实现 send_frame / recv_frame
-info = client.call("Device.getInfo")        # 返回 protobuf 消息对象
-client.call_oneway("Device.setLed", r=255, g=0, b=0)
+client = RpcClient(link, codec)             # link 需实现 send_frame / recv_frame
+info = client.call("Device.getInfo")         # 返回 protobuf 消息对象
+client.call_oneway("Device.setLed", on=True, brightness=255)
 ```
 
 ---
@@ -192,15 +195,24 @@ int  mrpc_endpoint_can_free(const mrpc_endpoint *ep);
 **收帧由移植层自己做**（成帧逻辑留在传输层），框架不参与。
 **端点注册表由框架持有**——「系统里有几个端点」是框架知识，不进传输层。
 
-### 编译期开关
+### 编译期开关与旋钮
 
 | 宏 | 默认 | 含义 |
 |---|---:|---|
 | `MRPC_ENABLE_ASYNC` | 0 | 异步 job 池是否编入 |
 | `MRPC_ASYNC_TICK` | 0 | tick 是否做超时扫描。`0` = 空桩（API 仍在，移植方代码无需条件编译）；`1` = 完整实现 |
 | `MRPC_MAX_ENDPOINTS` | 8 | 框架端点注册表容量（`mrpc_tick_all` 一次最多推进的端点数） |
+| `MRPC_ASYNC_WORKERS` | 4 | 常驻 worker 数 M |
+| `MRPC_ASYNC_MQ_DEPTH` | 8 | 全局队列深度 D |
+| `MRPC_ASYNC_MAX_INFLIGHT` | 2 | 每端点在途配额 q |
+| `MRPC_ASYNC_TX_DEPTH` | 2 | 每端点发送队列深度 |
+| `MRPC_MAX_PENDING` | 16 | 单端点 req_id 在途表容量（服务端 pending 与客户端 inflight 共用） |
+| `MRPC_MAX_STRUCT_SIZE` | 256 | 允许的最大消息结构体尺寸 |
+| `MRPC_SCRATCH_BYTES` | 256 | 解码暂存区容量（须 ≥ `MRPC_MAX_STRUCT_SIZE`，编译期断言保证） |
+| `MRPC_DEFAULT_ASYNC_TIMEOUT_MS` | 5000 | 异步 job 默认超时 |
+| `MRPC_MAX_FRAME_SIZE` | 256 | 单帧上限（含 12 字节帧头） |
 
-四组组合都必须能编译：
+四组宏组合都必须能编译：
 
 | `MRPC_ENABLE_ASYNC` | `MRPC_ASYNC_TICK` | 行为 |
 |---:|---:|---|
@@ -240,14 +252,14 @@ free(cn);
 要点：
 - 端口层 `minirpc_tcp_link_recv(..., MRPC_TCP_RECV_BLOCK)` 传 `0xFFFFFFFF`，
   `select(timeval=NULL)` 无限等——不再有 5ms / 15ms 轮询空转。
-- tick 可与收帧**并发**，前提是时钟读写已纳入框架的 `pool_lock`（本版本已做，
-  `tests/test_concurrent_tcp.c` 的 C6 用例供 TSAN 验证）。
+- tick 可与收帧**并发**，前提是时钟读写已纳入框架的 `pool_lock`
+  （`tests/test_concurrent_tcp.c` 的 C6 用例供 TSAN 验证）。
 - 注册表容量 `MRPC_MAX_ENDPOINTS` 默认 8（编译期可覆盖），满了时 init 仍成功
-  但该端点不进注册表。C5 上限 8 连接正好对齐。
+  但该端点不进注册表。
 - `mrpc_tick_all` 持锁只做指针快照、锁外逐个 tick —— tick 内部各子步骤会拿
   同一把锁，持锁调用会自锁死锁；`deinit` 用 `tick_refs` 等在途快照归零。
 - stop 时必须 `shutdown(SHUT_RDWR)` 所有活跃 conn 的 socket，
-  否则阻塞在 recv 上的任务永远不醒、socket 泄漏。C5 用静态活跃连接表实现。
+  否则阻塞在 recv 上的任务永远不醒、socket 泄漏。
 
 ---
 
@@ -261,14 +273,14 @@ free(cn);
 
 | type 字节 | 语义 | 接收端行为 |
 |---|---|---|
-| `bit6 = 0` | 客户端 → 服务端的单向请求（历史行为） | 查方法表、解码参数、**执行本地 impl**，不回响应 |
+| `bit6 = 0` | 客户端 → 服务端的单向请求 | 查方法表、解码参数、**执行本地 impl**，不回响应 |
 | `bit6 = 1` | 服务端 → 客户端的**推送帧** | **不执行任何本地 impl**，只把载荷交给 `on_push` 回调 |
 
 方向位是必需的：ONEWAY 原本只有一种语义，没有方向位时客户端无法区分
 「服务端推来的数据」与「客户端发出去的单向请求」，
 于是会在客户端上跑起根本不该跑的实现。
 
-帧头仍是 12 字节，`type` 字节的位布局变为：
+帧头仍是 12 字节，`type` 字节的位布局为：
 
 ```
 bit7   MRPC_FRAME_FLAG_LAYOUT   编码标志（WIRE 线格式 / LAYOUT 内存镜像）
@@ -354,6 +366,11 @@ client.poll(timeout=0.05)
 | `esp32-c5-tcpsrv` | `1`（全局 MQ + 4 worker 池） | 53120 B（**16.2%**） | 1099905 B（**83.9%**） |
 | **异步的净增** | — | **+2272 B** | **+2372 B** |
 
+> 上表为**成对构建**数据（同一版本、同一工具链、仅差一个宏），因此差值可直接归因。
+> 当前主线的固件（含服务端推送路径）实测为 Flash 1101559 B（**84.0%**）/
+> RAM 53216 B（**16.2%**），原始数据见
+> [`results/2026-12-08-c5-push.txt`](bench/esp32-c5/results/2026-12-08-c5-push.txt)。
+
 复现：
 
 ```bash
@@ -362,8 +379,8 @@ pio run -e esp32-c5-tcpsrv-noasync    # 宏关
 pio run -e esp32-c5-tcpsrv            # 宏开
 ```
 
-> 两个 env 都要在**独立的 build 目录**下编译（`PLATFORMIO_BUILD_DIR`），
-> 否则改过 `platformio.ini` 后 SCons 要批量清旧 `.o`，容易触发工具链的删除拦截。
+> 两个 env 建议在**独立的 build 目录**下编译（`PLATFORMIO_BUILD_DIR`），
+> 避免改过 `platformio.ini` 后 SCons 批量清理旧 `.o`。
 > 凭据用 `MRPC_WIFI_SSID` / `MRPC_WIFI_PASS` 环境变量注入，**不要提交进仓库**。
 >
 > ```bash
@@ -372,8 +389,7 @@ pio run -e esp32-c5-tcpsrv            # 宏开
 > PLATFORMIO_BUILD_DIR=.pio/build/async-off pio run -e esp32-c5-tcpsrv-noasync
 > ```
 >
-> 同一 build 目录的**二次增量编译是正常的**（实测 3.49 s），
-> 只有「改过 ini → 批量清 `.o`」这一种情况会被拦。
+> 同一 build 目录的**二次增量编译是正常的**（实测 3.49 s）。
 
 ### RPC 部分的独立占用（不含 WiFi/TCP/Arduino）
 
@@ -410,9 +426,9 @@ pio run -e esp32-c5-tcpsrv            # 宏开
 **三条结论**：
 
 1. **异步能力的真实成本是 RAM 2272 B + Flash 4886 B**（框架核心 14626 − 9740）。
-   RAM 的 2272 B 全部来自 `minirpc_async.o` 里的 `g_pool` 全局结构，与之前整表对照的
+   RAM 的 2272 B 全部来自 `minirpc_async.o` 里的 `g_pool` 全局结构，与整表对照的
    `+2272 B` **完全吻合** —— 两条独立测法互相印证。
-2. ** nanopb 才是 Flash 大头**：整个 RPC 栈 31950 B Flash 里，nanopb 运行时占 15998 B（50%）。
+2. **nanopb 才是 Flash 大头**：整个 RPC 栈 31950 B Flash 里，nanopb 运行时占 15998 B（50%）。
    如果要压 Flash，优先考虑裁剪 nanopb 特性或换更小的序列化方案，
    而不是动 minirpc 自己的代码。
 3. **ASYNC=0 时框架 RAM 占用为 0**：异步块连编译都不进，端点结构里也不留位置，
@@ -437,9 +453,9 @@ pio run -e esp32-c5-tcpsrv            # 宏开
 
 | | 宏开 `ASYNC=1` | 宏关 `ASYNC=0` | 差值 |
 |---|---:|---:|---:|
-| `sizeof(mrpc_endpoint)`（C5 32 位） | 1060 B | 496 B | **+564 B** |
+| `sizeof(mrpc_endpoint)`（C5 32 位） | 1064 B | 500 B | **+564 B** |
 | `sizeof(mrpc_endpoint_async)` | 564 B | —（不存在） | — |
-| `offsetof(mrpc_endpoint, async)` | 496 B | — | — |
+| `offsetof(mrpc_endpoint, async)` | 500 B | — | — |
 
 **设计要点**：
 
@@ -447,13 +463,12 @@ pio run -e esp32-c5-tcpsrv            # 宏开
    不随连接数增长。若改成「每端点一个 MQ」，8 条连接就要多付 8 × 2240 B ≈ 17.5 KB。
 2. **每端点的增量只有 564 B**，且其中 512 B 是发送队列（深度 2 × 256 B 最大帧）。
    发送队列深度是可调旋钮 `MRPC_ASYNC_TX_DEPTH`，内存紧张时可降到 1。
-3. **宏关时异步一字节不占**：`mrpc_endpoint` 里没有 async 块（496 B vs 1060 B），
+3. **宏关时异步一字节不占**：`mrpc_endpoint` 里没有 async 块，
    框架侧 `mrpc_async_*` 全部退化为桩实现（只存指针 / 返回固定值），
    上层移植代码**不需要条件编译** —— 有异步就初始化池，没有就什么都不做。
-4. **桌面 64 位参考值**：`sizeof(mrpc_endpoint)` = 1352 B（宏开）/ 792 B（宏关）。
-   差值 292 B 全部落在 async 块**之前**的指针区（每指针 4→8 B）；
+4. **桌面 64 位参考值**：`sizeof(mrpc_endpoint)` = 1360 B（宏开）/ 800 B（宏关）。
    `mrpc_endpoint_async` / `mrpc_mq_item` / `mrpc_flight_ent` 三者两种位宽完全一致
-   （内部只有定长数组和整数，无裸指针）。**C5 上比桌面省 292 B / 端点**。
+   （内部只有定长数组和整数，无裸指针）。**C5 上比桌面省约 300 B / 端点**。
 
 ### 编译期尺寸门禁
 
@@ -465,7 +480,7 @@ MRPC_STATIC_ASSERT(offsetof(mrpc_endpoint, async) + sizeof(mrpc_endpoint_async)
                    "mrpc_endpoint 的 async 块必须是最后一个成员（尺寸门禁依赖这条）");
 ```
 
-C5 32 位实测 `496 + 564 = 1060 = sizeof(endpoint)` → **PASS**。
+C5 32 位实测 `500 + 564 = 1064 = sizeof(endpoint)` → **PASS**。
 
 ---
 
@@ -545,14 +560,44 @@ pip install pyserial && python scripts/capture.py COM6 results/out.txt 25
 
 ## 测试
 
+### 框架测试（不依赖 IDL）
+
 | 测试 | 内容 |
 |---|---|
-| `tests/test_frame.c` | 帧格式层 C / Python 字节一致性（268 项）——不依赖 IDL |
+| `tests/test_frame.c` | 帧格式层 C / Python 字节一致性——不依赖 IDL |
+| `tests/test_push.c` | 服务端推送：方向位编解码、`on_push` 回调、不误执行本地 impl、req_id 不与在途表冲突 |
+| `tests/test_frame_diff.py` | 帧解析层 C / Python 差分（粘包 / 半包 / 丢字节重同步） |
+| `tests/test_python_push.py` | Python 推送全链路，含**与 C 侧帧字节一致**断言 |
+| `tests/test_endpoint_diff.py` | 端点语义 C / Python 差分（路由 / req_id 配对 / 错误码） |
+| `tests/test_python_frame.py` | Python 帧格式单测 |
+
+### IDL 相关测试
+
+| 测试 | 内容 |
+|---|---|
 | `bench/esp32-c5/tests/test_core.c` | 核心运行时：req_id 分配、转发表、本地分发、未知方法、转发流、编码选择、握手与 LAYOUT 直投 |
-| `bench/esp32-c5/tests/test_wire.c` | **C(nanopb) 与 Python(protobuf) 逐字节一致**（71 项）+ 畸形输入拒绝 |
-| `bench/esp32-c5/tests/test_client.py` | Python 客户端端到端：调用、编解码、错误响应、超时、oneway（16 项） |
-| `bench/esp32-c5/bench/bench_codec.c` | 编解码基准核心（平台无关），由 `bench/esp32-c5/src/main.cpp` 驱动 |
-| `bench/esp32-c5/` | ESP32-C5 芯片实测工程（PlatformIO）：微基准 + 双任务端到端 + 共享内存链路 |
+| `bench/esp32-c5/tests/test_wire.c` | **C(nanopb) 与 Python(protobuf) 逐字节一致** + 畸形输入拒绝 |
+| `bench/esp32-c5/tests/test_client.py` | Python 客户端端到端：调用、编解码、错误响应、超时、oneway |
+
+### 运行时与并发测试
+
+| 测试 | 内容 |
+|---|---|
+| `tests/test_async.c` | 异步 job 池：不变量、配额、公平性、超时判权、背压、槽位回收 |
+| `tests/test_concurrent_tcp.c` | 真线程 + 真 TCP：并发度、req_id 配对、payload 不串、背压 |
+| `tests/test_tick_semantics.c` | tick 的超时语义、`on_frame` 必须归还视图 |
+| `tests/test_tick_all.c` | 端点注册表与 `mrpc_tick_all` |
+| `tests/test_runtime_safety.c` | 运行时安全边界 |
+| `tests/test_struct_fit.c` | 编译期尺寸门禁 |
+| `tests/test_layout_guard.c` | LAYOUT 长度硬校验 |
+| `tests/test_negotiation.c` | 握手与编码协商 |
+| `tests/test_forward_route.c` | 转发路由 |
+| `tests/test_response_delivery.c` | 响应投递路径 |
+| `tests/test_client_c.c` | C 侧客户端 |
+| `tests/test_async_macro_off.c` | 宏关闭路径 |
+
+门禁含 **ASAN/UBSAN** 与 **TSAN** 复跑；TSAN 报告的数据竞争一律视为门禁失败。
+`tools/mutation_check_async.sh` 与 `tools/mutation_check_bidir.sh` 用变异测试自证门禁有效性。
 
 > 依赖 IDL 的测试放在 `bench/esp32-c5/tests/`，框架自带的测试放 `tests/`。
 > 分界依据是「是否需要 IDL 派生的代码」，而不是「是不是测试」。
@@ -565,18 +610,14 @@ C 侧用 nanopb **解码后再重新编码**，要求重编码结果与 Python �
 
 ## 文档
 
-- [架构设计](docs/架构设计.md) —— 需求约束、关键决策、模块划分（**总纲**：记决策与理由）
-- [异步 job 池设计契约 v1](docs/异步job池设计契约v1.md) —— 全局 MQ + 固定 worker 池、端点锁内判权、超时从入队起算
-- [双向 RPC 设计](docs/双向RPC设计.md) —— req_id 端点内唯一、客户端在途表、注入式 codec
-- [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) —— WIRE vs LAYOUT 的真实芯片数据与调试期优势
+| 文档 | 内容 |
+|---|---|
+| [架构设计](docs/架构设计.md) | 需求约束、分层结构、帧格式、关键设计决策（**总纲**） |
+| [异步 job 池设计契约](docs/异步job池设计契约v1.md) | 全局 MQ + 固定 worker 池、端点锁内判权、超时从入队起算 |
+| [双向 RPC 设计](docs/双向RPC设计.md) | req_id 端点内唯一、客户端在途表、注入式 codec |
+| [实测：ESP32-C5 性能基线](docs/实测-ESP32-C5性能基线.md) | WIRE vs LAYOUT 的真实芯片数据与调试期优势 |
 
-> 总纲记「决策与理由」，专题记「怎么做与怎么验」——同一件事不在两处各写一遍。
->
-> `docs/并行调用异步化设计.md` 是异步 job 池的**旧契约**，已被
-> [异步 job 池设计契约 v1](docs/异步job池设计契约v1.md) 取代，
-> 原件归档在 `docs/archive/`，仅作历史留存、不再作为实现依据。
-
-> 项目的决策过程记录（选型拍板与取舍理由）属于内部工程记录，不随源码仓库分发。
+> 总纲记「架构与取舍」，专题记「怎么做与怎么验」——同一件事不在两处各写一遍。
 
 ---
 
