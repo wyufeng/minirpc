@@ -18,64 +18,21 @@
 **不依赖任何具体 IDL 及其生成产物**。方法号、参数编码、返回值解码全部由调用方注入。
 Python 侧已有 `ServiceCodec` 作为范例，C 侧对称地补上 `mrpc_client_codec`。
 
-## 1. 设计决策
+## 1. 取舍摘要
 
-### 决策一：C 侧客户端编解码走注入式接口，不扩生成物
+以下五条是本契约成立的前提。取舍理由的完整推导见
+[架构设计 §3](架构设计.md#3-关键设计决策)，本文只给结论与「为什么不选另一条路」。
 
-C 侧服务端方向已有 `mrpc_method_entry`（由生成物产出），含 `decode`（payload→args）
-与 `encode`（result→payload）。
-
-但客户端方向需要的是**反过来的两个函数**：请求 args→bytes、响应 bytes→ret。
-服务端方法表里的 `encode` 是 ret→bytes，拿来编请求参数并不成立
-（参数与返回值是不同消息类型）。
-
-因此**不复用 `mrpc_method_entry`**，改为新增注入式接口 `mrpc_client_codec`，
-与 Python 的 `ServiceCodec` 严格对称：
-
-| 概念 | Python | C |
+| # | 结论 | 不选另一条路的原因 |
 |---|---|---|
-| 方法号映射 | `ServiceCodec.method_ids` | `mrpc_client_codec` 逐方法查询（见 §2.1） |
-| 参数打包 | `pack_args` | `encode_args` |
-| 参数解包（服务端需要） | `unpack_args`（可选扩展） | 服务端已有 `mrpc_method_entry.decode` |
-| 返回值解包 | `unpack_ret` | `decode_ret` |
-| 返回值打包（服务端需要） | `pack_ret`（可选扩展） | 服务端已有 `mrpc_method_entry.encode` |
+| 1 | C 侧客户端编解码走注入式接口 `mrpc_client_codec`，不扩生成物 | 服务端方法表的 `encode` 是 ret→bytes，拿来编请求参数不成立；复用它会逼框架认识具体 IDL |
+| 2 | C 侧只提供异步调用，不提供阻塞同步版 | 嵌入式/RTOS 场景阻塞会挂住任务；同步语义由 Python 侧承担 |
+| 3 | 异步回调收到原始 payload，不做自动解码 | 调用方提供的 `ret_buf` 生命周期要跨越回调时刻，极易变成悬垂指针 |
+| 4 | req_id 空间在端点内统一，客户端在途表与服务端 pending 表共用 | 两套独立空间下分配器可能发出重复 req_id，响应将无法配对 |
+| 5 | 不改帧头长度 | 方向靠类型位区分、配对靠 req_id，现有帧头已足够承载双向语义 |
 
-> `mrpc_method_entry` 仍在服务端方向原样保留，不动它。
-
-### 决策二：C 侧只提供异步调用，不提供阻塞同步版
-
-嵌入式/RTOS 场景阻塞会挂住任务。C 侧只给 `mrpc_call_async`，
-由端点的时间路径驱动回调。同步语义由 Python 侧提供（Python 有线程与选择器）。
-
-### 决策三：异步回调收到**原始 payload**，不做自动解码
-
-理由：`ret_buf` 若由调用方在发起时提供，其生命周期要跨越回调触发时刻，
-极易变成悬垂指针 —— 这类问题的近亲正是「滞留帧导致响应错配」。
-
-约定与 `mrpc_frame_view` 一致：**payload 在回调执行期间有效，回调返回后失效**。
-需要留存由调用方自行拷贝。
-
-框架另提供便利函数 `mrpc_client_decode_ret()`，让调用方在回调里一行完成解码。
-
-### 决策四：req_id 空间在端点内统一，客户端在途表与服务端 pending 表共享
-
-同一端点既是客户端又是服务端时，若两套 req_id 空间独立，分配器可能发出重复 req_id，
-响应将无法配对。
-
-因此：**req_id 在端点内唯一**。`mrpc_endpoint_alloc_req_id()` 必须同时避开
-「客户端在途表」与「服务端 pending 表」。
-
-已有的 `pending_req_id[] / pending_ctx[] / pending_used[]` 语义是
-「本端点作为服务器端时，待处理请求的 req_id」—— 保留原样，
-客户端方向另加一张表，但**分配器共用**。
-
-### 决策五：不改帧头长度
-
-帧头已有 `msg_type`（REQUEST / RESPONSE / ERROR / ONEWAY）与 `req_id`，
-方向靠类型区分、配对靠 req_id。**不需要新增任何字段**。
-这正是当初把 `req_id` 与 `method_id` 分开设计的原因，现在正好兑现。
-
-服务端推送所需的**方向位**借用 type 字节的空闲 bit6，同样不扩帧头（见 §5）。
+> 第 1 条的完整接口定义见 §2.1，第 3 条的 payload 生命周期约定见 §2.3，
+> 第 4 条的分配器语义见 §2.2 与 §2.6。
 
 ## 2. C 侧契约
 
@@ -125,6 +82,18 @@ typedef struct {
 } mrpc_client_codec;
 ```
 
+**与 Python 侧 `ServiceCodec` 的对称关系**：
+
+| 概念 | Python | C |
+|---|---|---|
+| 方法号映射 | `ServiceCodec.method_ids` | `mrpc_client_codec` 逐方法查询 |
+| 参数打包 | `pack_args` | `encode_args` |
+| 参数解包（服务端需要） | `unpack_args`（可选扩展） | 服务端已有 `mrpc_method_entry.decode` |
+| 返回值解包 | `unpack_ret` | `decode_ret` |
+| 返回值打包（服务端需要） | `pack_ret`（可选扩展） | 服务端已有 `mrpc_method_entry.encode` |
+
+> `mrpc_method_entry` 仍在服务端方向原样保留，不动它。
+
 **框架不信任这些回调**：所有返回的长度都要经过框架的容量校验，
 任何写入前必须确认 `size <= cap`。
 
@@ -146,6 +115,12 @@ typedef struct {
 
 槽位的占用标记是条目内的 `used` 字段（单一事实源），不另设一份平行的占用数组，
 避免两份状态不同步。
+
+**req_id 分配器共用**：已有 `pending_req_id[] / pending_ctx[] / pending_used[]`
+的语义是「本端点作为服务端时，待处理请求的 req_id」——保持原样。
+客户端方向另加一张表，但**分配器共用**：`mrpc_endpoint_alloc_req_id()`
+必须同时避开服务端 pending 表与客户端在途表，否则同一端点既是客户端
+又是服务端时会发出重复 req_id，响应将无法配对。
 
 ### 2.3 公开 API
 
@@ -367,16 +342,12 @@ server.send_push("Device.notify", result={"battery": 88})
 `RpcClient.poll()` 是推送的**主动排空入口** —— 推送不需要客户端发起请求，
 若没有 poll，推送帧会滞留在解析器缓冲里直到下一次 `call()` 才被处理。
 
-## 5. 帧头位定义（不扩帧头）
+## 5. 帧头位定义
 
-```
-bit7   MRPC_FRAME_FLAG_LAYOUT   编码标志（WIRE 线格式 / LAYOUT 内存镜像）
-bit6   MRPC_FRAME_FLAG_PUSH     方向位（服务端 → 客户端推送）
-bit0-5 帧类型（MRPC_FRAME_TYPE_MASK = 0x3F）
-```
-
-标志位合集为 `MRPC_FRAME_FLAGS_MASK`，组帧 / 解帧时按该掩码透传。
-帧头保持 12 字节不变。
+type 字节的位布局（`MRPC_FRAME_FLAG_LAYOUT` / `MRPC_FRAME_FLAG_PUSH` /
+`MRPC_FRAME_TYPE_MASK = 0x3F`）由
+[架构设计 §2.1](架构设计.md#21-type-字节的位布局) 统一定义，本契约不重复列出。
+帧头保持 12 字节不变，标志位合集 `MRPC_FRAME_FLAGS_MASK` 按该掩码透传。
 
 ## 6. 跨语言对拍要求
 
