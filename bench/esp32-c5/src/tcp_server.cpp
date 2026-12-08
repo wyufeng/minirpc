@@ -74,10 +74,21 @@
 #define MRPC_C5_TCP_PORT 7788u
 #endif
 
-/* recv 超时（毫秒）：决定 conn 任务收帧的空转粒度 */
-#ifndef MRPC_C5_RECV_TIMEOUT_MS
-#define MRPC_C5_RECV_TIMEOUT_MS 5u
+/*
+ * tick 周期（毫秒）：时间驱动（异步 job 超时判定 / 客户端调用回收）
+ * 挂独立低优先级任务，与收帧任务彻底解耦。
+ *
+ * 旧版是每 5ms 在 conn 收帧循环里顺带 tick，空连接也在空转。
+ * 现在 conn 任务纯阻塞 recv（无帧时不醒），只有 tick 任务按这个周期跑。
+ * 20ms 足够：异步超时默认 5000ms，精度要求远没到毫秒级。
+ */
+#ifndef MRPC_C5_TICK_PERIOD_MS
+#define MRPC_C5_TICK_PERIOD_MS 20u
 #endif
+
+/* 活跃连接表上限：lwIP 的 socket 总数有限（CONFIG_LWIP_MAX_SOCKETS 默认 16），
+ * 扣掉监听 socket 与几个系统占用，8 条并发连接是安全值。 */
+#define MRPC_C5_MAX_CONNS 8
 
 /*
  * worker 任务栈大小。
@@ -252,69 +263,130 @@ typedef struct c5_conn {
     minirpc_tcp_link link;
     mrpc_endpoint ep;
     struct sockaddr_in peer;
+    /* 用 C11 原子而非 volatile：跨任务握手需要 happens-before，
+     * volatile 只保证不被优化掉，TSAN 会报竞态（同 test_concurrent_tcp.c 的教训）。 */
+    int tick_stop;   /* conn 置 1 = 请求 tick 退出 */
+    int tick_done;   /* tick 置 1 = 已真正退出（conn 等它，防 UAF） */
 } c5_conn;
 
+/* 活跃连接表（静态，用于 stop 时唤醒阻塞在 recv 上的 conn 任务）。
+ * 由 g_c5_osal.mutex 保护：accept 登记、conn 退出摘除、stop 遍历。 */
+static c5_conn *g_c5_conns[MRPC_C5_MAX_CONNS];
+
 /*
- * 一个连接 = 一个任务 = 一个端点 = 一条链路。
+ * 把 conn 登记进活跃表（供 stop 遍历唤醒）。
+ * 返回 0 表示表满 —— 此时连接必须拒绝，否则 stop 时会漏唤醒、任务卡死。
+ */
+static int c5_conn_register(c5_conn *cn)
+{
+    int ok = 0;
+    xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+    for (int i = 0; i < MRPC_C5_MAX_CONNS; ++i) {
+        if (g_c5_conns[i] == NULL) {
+            g_c5_conns[i] = cn;
+            ok = 1;
+            break;
+        }
+    }
+    xSemaphoreGive(g_c5_osal.mutex);
+    return ok;
+}
+
+static void c5_conn_unregister(c5_conn *cn)
+{
+    xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+    for (int i = 0; i < MRPC_C5_MAX_CONNS; ++i) {
+        if (g_c5_conns[i] == cn) {
+            g_c5_conns[i] = NULL;
+            break;
+        }
+    }
+    xSemaphoreGive(g_c5_osal.mutex);
+}
+
+/*
+ * 时间路径：每个端点一个 tick 任务。
  *
- * 收帧循环（poll 拆掉后的两条显式路径）：
- *   数据路径：minirpc_tcp_link_recv() 取一帧 → mrpc_endpoint_on_frame() 分发
- *   时间路径：mrpc_endpoint_tick() 推进端点时钟（异步 job 超时判定）
+ * 旧版把 tick 塞在 conn 的收帧循环里，5ms 一次，空连接也空转。
+ * 现在收帧改为纯阻塞 recv（无帧不醒），时间驱动独立成这个低优先级任务。
+ * 与收帧任务并发访问 ep->now_ms / 在途表是安全的 —— 框架内部已加锁
+ * （见 98449bc 的时钟锁修复与 test_concurrent_tcp.c C6 用例）。
+ */
+static void c5_tick_task(void *arg)
+{
+    c5_conn *cn = (c5_conn *)arg;
+    const TickType_t period = pdMS_TO_TICKS(MRPC_C5_TICK_PERIOD_MS);
+
+    while (g_c5_tcp_running && !__atomic_load_n(&cn->tick_stop, __ATOMIC_ACQUIRE)) {
+        mrpc_endpoint_tick(&cn->ep, (uint32_t)millis());
+        vTaskDelay(period);
+    }
+
+    __atomic_store_n(&cn->tick_done, 1, __ATOMIC_RELEASE); /* conn 据此确认可安全 free(cn) */
+    vTaskDelete(NULL);
+}
+
+/*
+ * 一个连接 = 两条任务 = 一个端点 = 一条链路：
+ *   - conn 任务：纯阻塞 recv → on_frame（无帧时完全不占 CPU）
+ *   - tick 任务：MRPC_C5_TICK_PERIOD_MS 周期推进端点时钟
  *
  * 耗时方法在**全局 worker 任务**里跑（sleep 让出 CPU），
  * 判权后由 worker 自己把响应帧写出去（经端点发送队列）。
- * conn 任务不需要被谁唤醒 —— 它只负责收新请求和判超时。
+ *
+ * 端点时钟在 tick 任务启动**之前**先对齐一次：deadline 用相对时钟算，
+ * tick 喂的是绝对 millis()，不同步会让首个请求被秒判超时。
  */
 static void c5_conn_task(void *arg)
 {
     c5_conn *cn = (c5_conn *)arg;
+    TaskHandle_t tick_handle = NULL;
 
     mrpc_endpoint_init(&cn->ep, "c5srv", &cn->link.link, minirpc_tcp_link_ops());
     mrpc_endpoint_set_async_timeout(&cn->ep, 5000u);
+    mrpc_endpoint_set_time(&cn->ep, (uint32_t)millis());
 
+    __atomic_store_n(&cn->tick_stop, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&cn->tick_done, 0, __ATOMIC_RELEASE);
+    if (xTaskCreate(c5_tick_task, "mrpc_tick", 2048, cn, 1, &tick_handle) != pdPASS) {
+        c5_log("!! tick task create failed\n");
+        __atomic_store_n(&cn->tick_done, 1, __ATOMIC_RELEASE); /* 无 tick 任务，收尾无需等 */
+    }
+
+    /*
+     * 数据路径：纯阻塞 recv，一帧都不落就一直睡。
+     * MRPC_TCP_RECV_BLOCK 让 select(timeval=NULL) 无限等，彻底消除 5ms 空转。
+     * stop 时由 mrpc_c5_tcp_server_stop() shutdown socket 唤醒这里。
+     */
     while (g_c5_tcp_running) {
-        uint32_t now = (uint32_t)millis();
         mrpc_frame_view view;
         int rc;
 
-        /*
-         * 时间路径先走：把端点时钟推进到当前时刻。
-         *
-         * 顺序很重要：异步 flight 的 deadline = 提交时刻的 ep->now_ms + timeout，
-         * 若提交时时钟还是初值 0，下一轮 tick 就会把它判成「早就超时」→ 请求被秒杀。
-         */
-        mrpc_endpoint_tick(&cn->ep, now);
-
         memset(&view, 0, sizeof(view));
-        rc = minirpc_tcp_link_recv(&cn->link, &view, MRPC_C5_RECV_TIMEOUT_MS);
+        rc = minirpc_tcp_link_recv(&cn->link, &view, MRPC_TCP_RECV_BLOCK);
 
         if (rc == MRPC_OK) {
-            /* 数据路径：分发这一帧 */
             (void)mrpc_endpoint_on_frame(&cn->ep, NULL, &view);
         } else if (rc == MRPC_ERR_DISPATCH) {
             /*
-             * **必须检查 recv 的返回值**，否则连接会泄漏。
-             *
-             * MRPC_ERR_DISPATCH = 链路层不可用（对端关闭 / socket 错误）。
-             * 此时必须退出循环，走下面的清理路径：关 socket、释放端点。
-             *
-             * v2 架构下一条连接只占 **1 个 socket**（TCP），
-             * 不再有唤醒通道的 UDP socket 对。
-             * 但泄漏的代价依然高：ESP32 的 socket 是全局有限资源
-             * （CONFIG_LWIP_MAX_SOCKETS=16），
-             * 泄漏几条后续 accept() 就会静默失败
-             * （lwIP 分配不到 socket），客户端表现为「连上了但永远没响应」。
+             * 链路不可用（对端关闭 / stop 时 socket 被 shutdown / socket 错误）。
+             * 必须退出循环走清理：关 socket、摘表、释放端点。
+             * socket 是全局有限资源（CONFIG_LWIP_MAX_SOCKETS=16），
+             * 泄漏几条后续 accept() 就会静默失败。
              */
             c5_log("conn closed by peer\n");
             break;
         }
+        /* MRPC_ERR_TIMEOUT 在阻塞模式下不会出现；其余错误继续等 */
+    }
 
-        /*
-         * recv 的超时很短（默认 5ms），这里再让出一下 CPU。
-         * 单核上不能让 conn 任务霸占 CPU，否则 worker 任务跑不起来。
-         */
+    /* 停 tick 任务并等它真正退出 —— 否则它会访问已 free 的 cn */
+    __atomic_store_n(&cn->tick_stop, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&cn->tick_done, __ATOMIC_ACQUIRE)) {
         vTaskDelay(1);
     }
+
+    c5_conn_unregister(cn);
 
     /*
      * 端点销毁前的收尾（v2 架构）：
@@ -366,11 +438,22 @@ static void c5_accept_task(void *arg)
             continue;
         }
         cn->peer = peer;
+        __atomic_store_n(&cn->tick_stop, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&cn->tick_done, 0, __ATOMIC_RELEASE);
+
+        /* 先登记再起任务：表满时 conn 无法被 stop 唤醒，必须拒绝连接 */
+        if (!c5_conn_register(cn)) {
+            c5_log("!! too many connections (max %d), reject\n", MRPC_C5_MAX_CONNS);
+            close(fd);
+            free(cn);
+            continue;
+        }
 
         /* 链路初始化：v2 架构下只建 TCP socket，不再建 UDP 唤醒通道 */
         minirpc_tcp_link_init(&cn->link, fd);
 
         if (xTaskCreate(c5_conn_task, "mrpc_conn", 6144, cn, 3, NULL) != pdPASS) {
+            c5_conn_unregister(cn);
             minirpc_tcp_link_close(&cn->link);
             free(cn);
             continue;
@@ -503,6 +586,24 @@ bool mrpc_c5_tcp_server_start(void)
 void mrpc_c5_tcp_server_stop(void)
 {
     g_c5_tcp_running = false;
+
+    /*
+     * 唤醒所有阻塞在 recv 上的 conn 任务。
+     * conn 现在是纯阻塞 recv（MRPC_TCP_RECV_BLOCK），不 shutdown 的话
+     * 它们会永远卡在 select(timeval=NULL) 里，任务与 socket 全泄漏。
+     * shutdown(SHUT_RDWR) 让 recv 返回 0 → conn 走 MRPC_ERR_DISPATCH 清理路径。
+     */
+    if (g_c5_osal.mutex != NULL) {
+        xSemaphoreTake(g_c5_osal.mutex, portMAX_DELAY);
+        for (int i = 0; i < MRPC_C5_MAX_CONNS; ++i) {
+            c5_conn *cn = g_c5_conns[i];
+            if (cn != NULL) {
+                shutdown(cn->link.fd, SHUT_RDWR);
+            }
+        }
+        xSemaphoreGive(g_c5_osal.mutex);
+    }
+
     if (g_c5_listen_fd >= 0) {
         close(g_c5_listen_fd);
         g_c5_listen_fd = -1;

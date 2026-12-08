@@ -203,6 +203,32 @@ void mrpc_endpoint_tick(mrpc_endpoint *ep, uint32_t now_ms);
 > 若提交时时钟还是初值 0 而真实时钟是个大数，下一轮 tick 会把它判成「早就超时」。
 > 典型写法是**先 tick、再收帧分发**。
 
+### C5 落地示例（两条路径分到两个任务）
+
+`bench/esp32-c5/src/tcp_server.cpp` 是完整参考实现：
+
+```c
+/* 数据路径：conn 任务纯阻塞，无帧时完全不醒（零空转） */
+while (running) {
+    rc = minirpc_tcp_link_recv(&link, &view, MRPC_TCP_RECV_BLOCK);
+    if (rc == MRPC_OK) mrpc_endpoint_on_frame(&ep, NULL, &view);
+}
+
+/* 时间路径：每端点一个低优先级任务，20ms 周期 */
+while (running && !tick_stop) {
+    mrpc_endpoint_tick(&ep, (uint32_t)millis());
+    vTaskDelay(pdMS_TO_TICKS(20));
+}
+```
+
+要点：
+- 端口层 `minirpc_tcp_link_recv(..., MRPC_TCP_RECV_BLOCK)` 传 `0xFFFFFFFF`，
+  `select(timeval=NULL)` 无限等——不再有 5ms / 15ms 轮询空转。
+- tick 可与收帧**并发**，前提是时钟读写已纳入框架的 `pool_lock`（本版本已做，
+  `tests/test_concurrent_tcp.c` 的 C6 用例供 TSAN 验证）。
+- stop 时必须 `shutdown(SHUT_RDWR)` 所有活跃 conn 的 socket，
+  否则阻塞在 recv 上的任务永远不醒、socket 泄漏。C5 用静态活跃连接表实现。
+
 ---
 
 ## 资源占用（ESP32-C5 实测）
