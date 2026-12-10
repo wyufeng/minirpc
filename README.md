@@ -39,6 +39,7 @@ minirpc/
 │                       #   minirpc_client.h / minirpc_osal.h / minirpc_err.h）
 ├── src/                # 运行时实现：核心分发、帧格式、链路、异步 job 池
 ├── ports/bsd_socket/   # BSD socket 移植层（TCP 链路：成帧 + 非阻塞发送）
+├── ports/uart/         # UART 移植层（串口链路：字节由应用 push，发送走 tx 回调）
 ├── python/minirpc/     # Python 运行时（帧格式 + 客户端 + 服务端 + ServiceCodec 接口）
 ├── tests/              # 与 IDL 无关的框架测试（C / Python 帧格式与端点一致性）
 ├── bench/esp32-c5/     # ESP32-C5 实测工程（PlatformIO）+ 原始采集数据
