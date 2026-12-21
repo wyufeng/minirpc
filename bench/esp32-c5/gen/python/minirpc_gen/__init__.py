@@ -1,5 +1,5 @@
 """
-minirpc 生成包（C5 实测工程专用）
+minirpc 生成包（代码生成产物）
 
 本包由 tools/gen.py 自动生成，内容来自
 bench/esp32-c5/idl/minirpc.proto。

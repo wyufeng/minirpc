@@ -2,10 +2,11 @@
 minirpc 生成的类型与打包函数（Python 侧）
 
 本文件由 tools/gen.py 自动生成，请勿手工修改。
-与 C 侧 bench/esp32-c5/gen/mrpc_service.h 使用同一份 bench/esp32-c5/idl/minirpc.proto，
+与 C 侧 bench/esp32-c5/gen/mrpc_service.h 使用同一份 
+bench/esp32-c5/idl/minirpc.proto，
 线格式为 protobuf（nanopb WIRE），两端逐字节一致。
 
-本模块属于 C5 实测工程，不属于框架本体。框架通过
+本模块属于实测工程，不属于框架本体。框架通过
 minirpc.codec.ServiceCodec 接口与它交互，框架不 import 本模块。
 """
 

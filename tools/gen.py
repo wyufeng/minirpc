@@ -45,6 +45,8 @@ from google.protobuf import descriptor_pb2
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 # IDL 随 C5 实测工程一起存放（C 侧实测用的接口定义）
+# —— 默认值指向 C5 工程；S3 bench 通过 --proto-dir 复用同一份 .proto
+#    （两板跑同一套接口定义，方法号必须一致），但把派生产物写到自己的目录。
 PROTO_DIR = os.path.join(ROOT, "bench", "esp32-c5", "idl")
 PROTO_FILE = "minirpc.proto"
 OPTIONS_FILE = "minirpc.options"
@@ -59,6 +61,24 @@ GEN_DIR = os.path.join(ROOT, "bench", "esp32-c5", "gen")
 # 框架本体（python/minirpc）不认识这份 IDL，只通过 ServiceCodec 接口与它交互。
 PY_GEN_PKG = os.path.join(ROOT, "bench", "esp32-c5", "gen", "python", "minirpc_gen")
 PB2_PATH = os.path.join(PY_GEN_PKG, "minirpc_pb2.py")
+
+# 运行期可改的路径（由 main() 的命令行参数覆盖）
+# 这几个模块级变量在 Model 构造与各 gen_* 函数里被读取，
+# 所以覆盖必须在构造 Model 之前完成。
+_PATHS = {
+    "proto_dir": PROTO_DIR,
+    "gen_dir": GEN_DIR,
+    "py_gen_dir": PY_GEN_PKG,
+    "pb2_path": PB2_PATH,
+}
+
+
+def _rel(path: str) -> str:
+    """把绝对路径转成相对仓库根的路径，用于写进生成文件的注释里。"""
+    try:
+        return os.path.relpath(path, ROOT).replace(os.sep, "/")
+    except ValueError:
+        return path.replace(os.sep, "/")
 
 # ---------------------------------------------------------------- 类型映射
 
@@ -348,7 +368,9 @@ def c_type_of(model: Model, full_name: str) -> str:
 def gen_service_h(model: Model) -> str:
     L: List[str] = []
     L.append("/* 本文件由 tools/gen.py 自动生成，请勿手工修改 */")
-    L.append("/* 数据源：bench/esp32-c5/idl/minirpc.proto + bench/esp32-c5/idl/minirpc.options */")
+    L.append("/* 数据源：%s + %s */" % (
+        _rel(os.path.join(_PATHS["proto_dir"], PROTO_FILE)),
+        _rel(os.path.join(_PATHS["proto_dir"], OPTIONS_FILE))))
     L.append("#ifndef MRPC_SERVICE_H")
     L.append("#define MRPC_SERVICE_H")
     L.append("")
@@ -537,12 +559,13 @@ def layout_hash(model: Model) -> int:
 
 def gen_py_pkg_init(model: Model) -> str:
     """生成 minirpc_gen 包的 __init__.py（把常用符号提升到包级）。"""
+    proto_rel = _rel(os.path.join(_PATHS["proto_dir"], PROTO_FILE))
     return (
         '"""\n'
-        "minirpc 生成包（C5 实测工程专用）\n"
+        "minirpc 生成包（代码生成产物）\n"
         "\n"
         "本包由 tools/gen.py 自动生成，内容来自\n"
-        "bench/esp32-c5/idl/minirpc.proto。\n"
+        f"{proto_rel}。\n"
         "\n"
         "它属于**测试工程**而不是框架本体：框架通过\n"
         "minirpc.codec.ServiceCodec 接口与它交互，双方不互相 import。\n"
@@ -574,11 +597,12 @@ def gen_py_types(model: Model) -> str:
     L.append("minirpc 生成的类型与打包函数（Python 侧）")
     L.append("")
     L.append("本文件由 tools/gen.py 自动生成，请勿手工修改。")
-    L.append("与 C 侧 bench/esp32-c5/gen/mrpc_service.h 使用同一份 "
-             "bench/esp32-c5/idl/minirpc.proto，")
+    L.append("与 C 侧 %s 使用同一份 " % _rel(
+        os.path.join(_PATHS["gen_dir"], "mrpc_service.h")))
+    L.append("%s，" % _rel(os.path.join(_PATHS["proto_dir"], PROTO_FILE)))
     L.append("线格式为 protobuf（nanopb WIRE），两端逐字节一致。")
     L.append("")
-    L.append("本模块属于 C5 实测工程，不属于框架本体。框架通过")
+    L.append("本模块属于实测工程，不属于框架本体。框架通过")
     L.append("minirpc.codec.ServiceCodec 接口与它交互，框架不 import 本模块。")
     L.append('"""')
     L.append("")
@@ -706,20 +730,43 @@ def write_if_changed(path: str, content: str) -> bool:
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="minirpc 代码生成器（descriptor 驱动）")
     ap.add_argument("--desc", default=DESC_PATH, help="protoc 导出的 FileDescriptorSet")
-    ap.add_argument("--options", default=os.path.join(PROTO_DIR, OPTIONS_FILE),
-                    help="nanopb 静态分配约束文件")
-    ap.add_argument("--pb2", default=PB2_PATH, help="protoc 生成的 Python 绑定")
+    ap.add_argument("--options", default=None,
+                    help="nanopb 静态分配约束文件（默认取 <proto-dir>/%s）" % OPTIONS_FILE)
+    ap.add_argument("--pb2", default=None,
+                    help="protoc 生成的 Python 绑定（默认取 <py-gen-dir>/minirpc_pb2.py）")
+    ap.add_argument("--proto-dir", default=None,
+                    help="IDL 所在目录（默认 bench/esp32-c5/idl；S3 bench 复用同一份 .proto）")
+    ap.add_argument("--gen-dir", default=None,
+                    help="C 侧派生产物输出目录（默认 bench/esp32-c5/gen）")
+    ap.add_argument("--py-gen-dir", default=None,
+                    help="Python 侧派生产物输出目录（默认 bench/esp32-c5/gen/python/minirpc_gen）")
     args = ap.parse_args(argv)
 
-    model = Model(args.desc, args.options, args.pb2)
+    # 覆盖路径：必须在构造 Model 与调用各 gen_* 之前完成，
+    # 因为生成文件里的注释会引用这些路径。
+    if args.proto_dir:
+        _PATHS["proto_dir"] = os.path.abspath(args.proto_dir)
+    if args.gen_dir:
+        _PATHS["gen_dir"] = os.path.abspath(args.gen_dir)
+    if args.py_gen_dir:
+        _PATHS["py_gen_dir"] = os.path.abspath(args.py_gen_dir)
+
+    proto_dir = _PATHS["proto_dir"]
+    gen_dir = _PATHS["gen_dir"]
+    py_gen_dir = _PATHS["py_gen_dir"]
+
+    options_path = args.options or os.path.join(proto_dir, OPTIONS_FILE)
+    pb2_path = args.pb2 or os.path.join(py_gen_dir, "minirpc_pb2.py")
+
+    model = Model(args.desc, options_path, pb2_path)
     global _MSGS
     _MSGS = model.messages
 
     outputs = [
-        (os.path.join(GEN_DIR, "mrpc_service.h"), gen_service_h(model)),
-        (os.path.join(GEN_DIR, "mrpc_service.c"), gen_service_c(model)),
-        (os.path.join(PY_GEN_PKG, "mrpc_types.py"), gen_py_types(model)),
-        (os.path.join(PY_GEN_PKG, "__init__.py"), gen_py_pkg_init(model)),
+        (os.path.join(gen_dir, "mrpc_service.h"), gen_service_h(model)),
+        (os.path.join(gen_dir, "mrpc_service.c"), gen_service_c(model)),
+        (os.path.join(py_gen_dir, "mrpc_types.py"), gen_py_types(model)),
+        (os.path.join(py_gen_dir, "__init__.py"), gen_py_pkg_init(model)),
     ]
     for path, content in outputs:
         changed = write_if_changed(path, content)
