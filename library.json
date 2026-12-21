@@ -1,0 +1,13 @@
+{
+  "name": "minirpc",
+  "version": "0.1.0",
+  "description": "面向 MCU 的极简 RPC 框架：12 字节帧头 + 链路抽象 + 可注入编解码",
+  "keywords": ["rpc", "mcu", "embedded", "protobuf", "serial"],
+  "license": "MIT",
+  "frameworks": "*",
+  "platforms": "*",
+  "build": {
+    "srcDir": "src",
+    "includeDir": "include"
+  }
+}
