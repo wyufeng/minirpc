@@ -51,6 +51,7 @@ from minirpc.frame import (  # noqa: E402
     FLAG_LAYOUT,
     FLAG_PUSH,
     FLAGS_MASK,
+    FRAME_BUF_SIZE,
     FRAME_HEADER_SIZE,
     MAGIC0,
     MAGIC1,
@@ -91,10 +92,16 @@ class _CaptureParser(FrameParser):
     S-8 的症状（新数据被重复拼接）会被后续 while 循环的
     「无合法帧头 → 只保留尾部 11 字节」部分掩盖，
     因此必须在裁剪发生**之前**观察缓冲内容。
+
+    buffer_size 显式传成与 max_frame_size 相同 ——
+    这样断言里的「最新 N 字节」口径不变（这些用例考的是
+    「裁剪后内容对不对」，不是「缓冲该多大」）。
     """
 
-    def __init__(self, max_frame_size: int = MAX_FRAME_SIZE):
-        super().__init__(max_frame_size)
+    def __init__(self, max_frame_size: int = MAX_FRAME_SIZE,
+                 buffer_size: int = 0):
+        super().__init__(max_frame_size,
+                         buffer_size or max_frame_size)
         self.snapshots: List[bytes] = []
 
     def _find_header(self) -> int:
@@ -188,7 +195,10 @@ def test_s9_oversized_feed_keeps_tail():
     check(result == ParseResult.OK and out is not None, "超长喂入后尾部的完整帧仍应被取出")
     if out is not None:
         check(out == frame, "取出的应是尾部那一帧")
-    check(len(parser.pending_bytes) <= MAX_FRAME_SIZE, "缓冲不得超过上限")
+    check(
+        len(parser.pending_bytes) <= FRAME_BUF_SIZE,
+        f"缓冲不得超过缓冲容量（{FRAME_BUF_SIZE}），实际 {len(parser.pending_bytes)}",
+    )
 
 
 def test_s9_oversized_feed_keeps_tail_variants():
@@ -345,8 +355,97 @@ def test_cross_language_constants():
     check(OFF_HDR_CRC + 2 == FRAME_HEADER_SIZE, "帧头字段必须正好铺满帧头")
 
 
+def test_issue2_buffer_decoupled():
+    """issue #2：缓冲容量与单帧上限必须解耦。
+
+    旧实现里缓冲容量被钉死在单帧上限上，于是「一次读入量 + 缓冲内剩余
+    字节 > 缓冲容量」时会丢弃最旧的字节 —— 而最旧的字节往往正好是一整帧的
+    **帧头**，这帧被整帧作废。精确边界：一次 feed 257 字节必丢，256 刚好安全。
+    """
+    print("[测试] issue #2：缓冲容量与单帧上限解耦")
+
+    cap = MAX_FRAME_SIZE
+    hdr = FRAME_HEADER_SIZE
+    full = build_frame(1, 1, MsgType.ONEWAY, bytes([0xAB]) * (cap - hdr))
+
+    # 默认缓冲（= 2 倍单帧上限）必须扛住「满帧 + 1 字节」这个必丢边界
+    parser = FrameParser()
+    result, frame = parser.feed(full + b"\x00")
+    check(
+        result == ParseResult.OK and frame is not None,
+        f"默认配置下满帧+1 字节不应丢帧（结果 {result.name}）",
+    )
+    if frame is not None:
+        check(frame == full, "取出的应是那一整帧")
+
+    # 两个满帧一次喂入：旧实现会丢第 1 帧
+    parser2 = FrameParser()
+    got = []
+    result, frame = parser2.feed(full + full)
+    if result == ParseResult.OK and frame is not None:
+        got.append(frame)
+    while True:
+        result, frame = parser2.feed(b"")
+        if result != ParseResult.OK or frame is None:
+            break
+        got.append(frame)
+    check(len(got) == 2, f"两个满帧一次喂入应吐出 2 帧，实际 {len(got)} 帧")
+
+    # 显式把缓冲容量压回单帧上限 → 应当复现旧行为（丢第 1 帧）
+    parser3 = FrameParser(max_frame_size=cap, buffer_size=cap)
+    got3 = []
+    result, frame = parser3.feed(full + full)
+    if result == ParseResult.OK and frame is not None:
+        got3.append(frame)
+    while True:
+        result, frame = parser3.feed(b"")
+        if result != ParseResult.OK or frame is None:
+            break
+        got3.append(frame)
+    check(
+        len(got3) == 1,
+        f"缓冲=单帧上限时应复现旧行为（只吐 1 帧），实际 {len(got3)} 帧",
+    )
+
+    # 默认缓冲容量必须大于单帧上限（否则「解耦」只是名义上的）
+    check(
+        FRAME_BUF_SIZE > MAX_FRAME_SIZE,
+        f"默认缓冲容量 {FRAME_BUF_SIZE} 应大于单帧上限 {MAX_FRAME_SIZE}",
+    )
+
+
+def test_issue2_frame_length_vs_buffer():
+    """issue #2 配套：「帧超长」判定按单帧上限算，不是按缓冲容量。
+
+    缓冲容量大于单帧上限是常态（大缓冲为了容下粘包）。若「帧超长」按
+    缓冲容量判，一个 payload_len 略大于单帧上限的帧会被误判为
+    「合法但没收全」而永久卡在缓冲里 —— 帧永远吐不出来。
+    """
+    print("[测试] issue #2：帧长上限与缓冲容量是两回事")
+
+    # 造一帧 payload 超过单帧上限、但帧头 CRC 合法的帧
+    over = bytearray(build_frame(3, 3, MsgType.REQUEST, b"\x00" * 4))
+    over[8] = 0xFF
+    over[9] = 0xFF  # payload_len = 65535
+    from minirpc.frame import crc16  # noqa: E402
+
+    over[10] = crc16(bytes(over[:10])) & 0xFF
+    over[11] = (crc16(bytes(over[:10])) >> 8) & 0xFF
+
+    # 缓冲给得很大（远超帧长），也必须把坏帧头丢掉并继续找后面的真帧
+    good = build_frame(4, 4, MsgType.RESPONSE, b"\x11\x22")
+    parser = FrameParser(max_frame_size=MAX_FRAME_SIZE,
+                          buffer_size=MAX_FRAME_SIZE * 16)
+    parser.feed(bytes(over))
+    result, frame = parser.feed(good)
+    check(
+        result == ParseResult.OK and frame == good,
+        "缓冲很大时，超长帧头必须被跳过、后面的真帧仍要取出",
+    )
+
+
 def main() -> int:
-    print("=== minirpc Python 帧层回归测试（S-8 / S-9 / M-17） ===")
+    print("=== minirpc Python 帧层回归测试（S-8 / S-9 / M-17 / issue #2） ===")
     test_s8_no_duplication()
     test_s8_no_duplication_variants()
     test_s9_oversized_feed_keeps_tail()
@@ -354,6 +453,8 @@ def main() -> int:
     test_s9_c_side_equivalence()
     test_m17_frame_payload_truncated()
     test_m17_error_code_payload()
+    test_issue2_buffer_decoupled()
+    test_issue2_frame_length_vs_buffer()
     test_cross_language_constants()
     print(f"\n通过 {_PASS}，失败 {_FAIL}")
     return 0 if _FAIL == 0 else 1

@@ -6,9 +6,19 @@
 
 #include <string.h>
 
-/* 解析缓冲容量必须与单帧上限一致：溢出裁剪与「帧超长」判定都依赖它 */
+/*
+ * 单帧上限至少要能容纳一个帧头。
+ *
+ * 注意：缓冲容量（MRPC_FRAME_BUF_SIZE）与单帧上限是两个独立的量，
+ * 「帧超长」的判定按**单帧上限**算，不是按缓冲容量 ——
+ * 缓冲比单帧大是常态（大缓冲是为了容下粘包），不能因此放宽帧长限制。
+ */
 MRPC_STATIC_ASSERT(MRPC_MAX_FRAME_SIZE >= (MRPC_FRAME_HEADER_SIZE + 1u),
                    "MRPC_MAX_FRAME_SIZE 至少要能容纳一个帧头");
+
+/* 缓冲容量至少要能容纳一整帧，否则连单帧都装不下 */
+MRPC_STATIC_ASSERT(MRPC_FRAME_BUF_SIZE >= MRPC_MAX_FRAME_SIZE,
+                   "缓冲容量不能小于单帧上限");
 
 /*
  * 帧头字段偏移必须首尾相接，正好铺满 12 字节帧头。
@@ -124,7 +134,8 @@ static int header_valid(const uint8_t *buf, size_t pos)
  * FrameParser._buf 的内容逐字节相同。
  *
  * 溢出策略（与 Python 侧 FrameParser.feed 完全一致）：
- *   - 缓冲容量 = sizeof(buf)。追加后若超容，**丢弃最旧的字节**，保留最新尾部。
+ *   - 缓冲容量 = sizeof(buf) = MRPC_FRAME_BUF_SIZE。追加后若超容，
+ *     **丢弃最旧的字节**，保留最新尾部。
  *   - 单次喂入本身就超过容量时，整段放不下，只保留该次数据的尾部。
  *
  * 关键不变式：任何分支都不得让 p->len 超过 sizeof(buf)，
@@ -251,11 +262,16 @@ mrpc_parse_result mrpc_frame_feed(mrpc_frame_parser *p, const uint8_t *data, siz
             uint16_t payload_len = rd_u16(p->buf + pos + MRPC_OFF_LENGTH);
             size_t total = MRPC_FRAME_HEADER_SIZE + (size_t)payload_len;
 
-            if (total > sizeof(p->buf))
+            if (total > MRPC_MAX_FRAME_SIZE)
             {
                 /*
                  * 长度字段说帧超长：帧头 CRC 通过说明这确实是合法帧头，
                  * 但 payload_len 不可信（或是恶意数据）。
+                 *
+                 * ⚠️ 判据是**单帧上限** MRPC_MAX_FRAME_SIZE，不是缓冲容量
+                 * sizeof(p->buf)。缓冲比单帧大是常态（大缓冲是为了容下粘包），
+                 * 若按缓冲容量判，一个 payload_len 略大于单帧上限的帧会被
+                 * 误判为「合法但没收全」而永久卡在缓冲里 —— 帧永远吐不出来。
                  *
                  * 丢掉帧头**以及它之前的全部字节**，然后从新的缓冲区头部
                  * 重新扫描（与 Python 侧 `del self._buf[:pos + 1]` 一致）。

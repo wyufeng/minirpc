@@ -212,6 +212,7 @@ int  mrpc_endpoint_can_free(const mrpc_endpoint *ep);
 | `MRPC_SCRATCH_BYTES` | 256 | 解码暂存区容量（须 ≥ `MRPC_MAX_STRUCT_SIZE`，编译期断言保证） |
 | `MRPC_DEFAULT_ASYNC_TIMEOUT_MS` | 5000 | 异步 job 默认超时 |
 | `MRPC_MAX_FRAME_SIZE` | 256 | 单帧上限（含 12 字节帧头） |
+| `MRPC_FRAME_BUF_SIZE` | 2×`MRPC_MAX_FRAME_SIZE` | 帧解析器缓冲容量（须 ≥ 单帧上限） |
 
 四组宏组合都必须能编译：
 
@@ -226,6 +227,34 @@ int  mrpc_endpoint_can_free(const mrpc_endpoint *ep);
 > 异步 flight 的 deadline = 提交时刻的 `ep->now_ms + timeout`；
 > 若提交时时钟还是初值 0 而真实时钟是个大数，下一轮 tick 会把它判成「早就超时」。
 > 典型写法是**先 tick、再收帧分发**。
+
+### 帧解析器的缓冲容量（`MRPC_FRAME_BUF_SIZE`）
+
+**单帧上限与缓冲容量是两个独立的量**，必须解耦配：
+
+| 量 | 宏 | 决定什么 |
+|---|---|---|
+| 单帧上限 | `MRPC_MAX_FRAME_SIZE` | 线格式上单帧能有多大（payload 上限 = 它 − 12） |
+| 缓冲容量 | `MRPC_FRAME_BUF_SIZE` | 一次能攒多少字节再组帧 |
+
+缓冲容量必须能容纳「**单次读入量 + 一个满帧**」。单次读入量由调用方决定：
+真实串口一次只读几十~几百字节，而 TCP / USB CDC 可能一次给整窗甚至多帧。
+
+> ⚠️ 两者绑在一起时，解析器在「读入量 + 缓冲内剩余字节 > 缓冲容量」时会
+> **丢弃最旧的字节**腾空间 —— 而最旧的字节往往正好是一整帧的**帧头**，
+> 于是这帧被整帧作废，接收端只能重同步。
+> 精确边界（单帧上限 256 时）：一次喂入 **257 字节必丢，256 字节刚好安全**。
+> 这就是 issue #2 修掉的那个缺陷。
+
+调大即可（编译期）：
+
+```bash
+# 单帧上限 1024、缓冲 64KB（够装下整个数据窗口）
+pio run -DMRPC_MAX_FRAME_SIZE=1024 -DMRPC_FRAME_BUF_SIZE=65536
+```
+
+Python 侧对应 `FrameParser(max_frame_size=..., buffer_size=...)`
+（`buffer_size` 省略时取 2 倍单帧上限）。
 
 ### C5 落地示例（每条连接一个收帧任务，全局一个 tick 任务）
 
@@ -567,7 +596,7 @@ pip install pyserial && python scripts/capture.py COM6 results/out.txt 25
 |---|---|
 | `tests/test_frame.c` | 帧格式层 C / Python 字节一致性——不依赖 IDL |
 | `tests/test_push.c` | 服务端推送：方向位编解码、`on_push` 回调、不误执行本地 impl、req_id 不与在途表冲突 |
-| `tests/test_frame_diff.py` | 帧解析层 C / Python 差分（粘包 / 半包 / 丢字节重同步） |
+| `tests/test_frame_diff.py` | 帧解析层 C / Python 差分（粘包 / 半包 / 丢字节重同步）+ **正确性基准**（缓冲配够时不得丢帧） |
 | `tests/test_python_push.py` | Python 推送全链路，含**与 C 侧帧字节一致**断言 |
 | `tests/test_endpoint_diff.py` | 端点语义 C / Python 差分（路由 / req_id 配对 / 错误码） |
 | `tests/test_python_frame.py` | Python 帧格式单测 |

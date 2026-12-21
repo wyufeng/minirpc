@@ -513,6 +513,95 @@ static void test_regress_null_payload(void)
     CHECK(plen == 0, "S-7: 空载荷帧的 length 字段应为 0，得到 %u", plen);
 }
 
+/*
+ * issue #2：帧解析器的缓冲容量与单帧上限必须解耦。
+ *
+ * 旧实现里缓冲容量被钉死在单帧上限上，于是「一次读入量 + 缓冲内剩余
+ * 字节 > 缓冲容量」时会丢弃最旧的字节 —— 而最旧的字节往往正好是一整帧的
+ * **帧头**，这帧被整帧作废。精确边界：一次 feed 257 字节必丢，256 刚好安全。
+ */
+static void test_issue2_buffer_decoupled(void)
+{
+    printf("\n=== 测试 6：issue #2 缓冲容量与单帧上限解耦 ===\n");
+
+    uint8_t payload[MRPC_MAX_FRAME_SIZE - MRPC_FRAME_HEADER_SIZE];
+    memset(payload, 0xAB, sizeof(payload));
+
+    uint8_t frame[MRPC_MAX_FRAME_SIZE];
+    size_t n = mrpc_frame_build(frame, sizeof(frame), 1, 1, MRPC_MSG_ONEWAY, payload,
+                                 (uint16_t)sizeof(payload));
+    CHECK(n == MRPC_MAX_FRAME_SIZE, "issue #2: 应能组出满帧，得到 %zu", n);
+
+    /* 默认缓冲（= 2 倍单帧上限）必须扛住「满帧 + 1 字节」这个必丢边界 */
+    {
+        uint8_t buf[MRPC_MAX_FRAME_SIZE + 1];
+        memcpy(buf, frame, n);
+        buf[n] = 0x00;
+
+        mrpc_frame_parser p;
+        mrpc_frame_parser_init(&p);
+        mrpc_parse_result r = mrpc_frame_feed(&p, buf, n + 1);
+        CHECK(r == MRPC_PARSE_OK, "issue #2: 满帧+1 字节不应丢帧，得到 %d", (int)r);
+        CHECK(p.delivered_len == n, "issue #2: 应交付整帧，得到 %zu", p.delivered_len);
+    }
+
+    /* 两个满帧一次喂入：旧实现会丢第 1 帧 */
+    {
+        uint8_t two[2 * MRPC_MAX_FRAME_SIZE];
+        memcpy(two, frame, n);
+        memcpy(two + n, frame, n);
+
+        mrpc_frame_parser p;
+        mrpc_frame_parser_init(&p);
+        mrpc_parse_result r = mrpc_frame_feed(&p, two, 2 * n);
+        CHECK(r == MRPC_PARSE_OK, "issue #2: 两个满帧一次喂入应返回 OK，得到 %d", (int)r);
+        CHECK(p.delivered_len == n, "issue #2: 第 1 帧不应丢失，得到 %zu", p.delivered_len);
+    }
+
+    /* 默认缓冲容量必须大于单帧上限（否则「解耦」只是名义上的） */
+    CHECK(MRPC_FRAME_BUF_SIZE > MRPC_MAX_FRAME_SIZE,
+          "issue #2: 默认缓冲容量 %u 应大于单帧上限 %u", (unsigned)MRPC_FRAME_BUF_SIZE,
+          (unsigned)MRPC_MAX_FRAME_SIZE);
+}
+
+/*
+ * issue #2 配套：「帧超长」判定按单帧上限算，不是按缓冲容量。
+ *
+ * 缓冲容量大于单帧上限是常态（大缓冲为了容下粘包）。若「帧超长」按
+ * 缓冲容量判，一个 payload_len 略大于单帧上限的帧会被误判为
+ * 「合法但没收全」而永久卡在缓冲里 —— 帧永远吐不出来。
+ */
+static void test_issue2_frame_length_vs_buffer(void)
+{
+    printf("\n=== 测试 7：issue #2 帧长上限与缓冲容量是两回事 ===\n");
+
+    /* 造一帧 payload 超过单帧上限、但帧头 CRC 合法的帧 */
+    uint8_t over[MRPC_FRAME_HEADER_SIZE + 8];
+    size_t n = mrpc_frame_build(over, sizeof(over), 3, 3, MRPC_MSG_REQUEST, NULL, 0);
+    CHECK(n == MRPC_FRAME_HEADER_SIZE, "issue #2: 应能组出空载荷帧，得到 %zu", n);
+    over[MRPC_OFF_LENGTH] = 0xFF;
+    over[MRPC_OFF_LENGTH + 1] = 0xFF; /* payload_len = 65535 */
+    uint16_t crc = mrpc_crc16(over, MRPC_OFF_HDR_CRC);
+    over[MRPC_OFF_HDR_CRC] = (uint8_t)(crc & 0xFF);
+    over[MRPC_OFF_HDR_CRC + 1] = (uint8_t)(crc >> 8);
+
+    /* 后面跟一帧真帧：坏帧头必须被跳过，真帧仍要取出 */
+    uint8_t good[64];
+    uint8_t pl[4];
+    memset(pl, 0x11, sizeof(pl));
+    size_t gn = mrpc_frame_build(good, sizeof(good), 4, 4, MRPC_MSG_RESPONSE, pl, 4);
+
+    uint8_t both[MRPC_FRAME_HEADER_SIZE + 8 + 64];
+    memcpy(both, over, n);
+    memcpy(both + n, good, gn);
+
+    mrpc_frame_parser p;
+    mrpc_frame_parser_init(&p);
+    mrpc_parse_result r = mrpc_frame_feed(&p, both, n + gn);
+    CHECK(r == MRPC_PARSE_OK, "issue #2: 跳过超长帧头后应返回 OK，得到 %d", (int)r);
+    CHECK(p.delivered_len == gn, "issue #2: 应交付后面那帧，得到 %zu", p.delivered_len);
+}
+
 int main(int argc, char **argv)
 {
     const char *vec_path = (argc > 1) ? argv[1] : "tests/vectors.json";
@@ -525,6 +614,8 @@ int main(int argc, char **argv)
     test_regress_no_duplicate_delivery();
     test_regress_overflow_feed();
     test_regress_null_payload();
+    test_issue2_buffer_decoupled();
+    test_issue2_frame_length_vs_buffer();
 
     printf("\n===================\n");
     printf("通过 %d，失败 %d\n", g_pass, g_fail);

@@ -32,6 +32,23 @@ CRC16_INIT = 0xEF4A
 
 MAX_FRAME_SIZE = 256
 
+#: 帧解析器的默认**缓冲容量**。与 MAX_FRAME_SIZE 是两个独立的概念：
+#:
+#:   MAX_FRAME_SIZE   单帧上限 —— payload 最大长度 = 它 - 帧头大小。
+#:   FRAME_BUF_SIZE   缓冲容量 —— 决定「一次能攒多少字节再组帧」。
+#:
+#: 缓冲容量必须能容纳「单帧 + 单次读入的字节数」。链路一次交给解析器
+#: 多少字节是**调用方决定**的（真实串口几十~几百字节，TCP / USB CDC 可能
+#: 一次给整窗甚至多帧），与单帧上限无关。
+#:
+#: 两者绑在一起时，只要「一次读入量 + 缓冲内剩余字节 > 缓冲容量」，
+#: 解析器就会**丢弃最旧的字节**来腾空间 —— 而最旧的字节往往正好是一整帧的
+#: **帧头**，于是这帧被整帧作废，接收端只能重同步。
+#:
+#: 默认取 2 倍单帧上限：既能容下「一满帧 + 一满帧」的粘包，又不显著增加开销。
+#: 需要更大（例如一次交付整个数据窗口）时传 ``buffer_size=`` 给 FrameParser。
+FRAME_BUF_SIZE = MAX_FRAME_SIZE * 2
+
 
 class MsgType(IntEnum):
     REQUEST = 0
@@ -175,9 +192,26 @@ class FrameParser:
     这一点由 tests/test_frame_diff.py 逐片比对守住（0 分叉）。
     """
 
-    def __init__(self, max_frame_size: int = MAX_FRAME_SIZE):
+    def __init__(self, max_frame_size: int = MAX_FRAME_SIZE,
+                 buffer_size: int = 0):
+        """构造解析器。
+
+        max_frame_size  单帧上限 —— payload 最大长度 = 它 - 帧头大小。
+                        决定「线格式上单帧能有多大」。
+        buffer_size     缓冲容量 —— 决定「一次能攒多少字节再组帧」。
+                        0 表示取默认值 FRAME_BUF_SIZE（= 2 倍单帧上限）。
+
+        两者**必须解耦**：缓冲容量要能容纳「单帧 + 单次读入的字节数」，
+        而单次读入量由调用方决定（真实串口几十~几百字节，
+        TCP / USB CDC 可能一次给整窗甚至多帧），与单帧上限无关。
+
+        绑在一起的后果：只要「一次读入量 + 缓冲内剩余字节 > 缓冲容量」，
+        解析器就丢弃最旧的字节来腾空间 —— 最旧的字节往往正好是一整帧的
+        **帧头**，这帧被整帧作废，接收端只能重同步。
+        """
         self._buf = bytearray()
         self._max = max_frame_size
+        self._cap = buffer_size or (max_frame_size * 2)
 
     @property
     def pending_bytes(self) -> bytes:
@@ -194,16 +228,16 @@ class FrameParser:
         返回 (结果, 帧)。结果为 OK 时帧非 None；NEED_MORE 时帧为 None。
 
         溢出策略（与 C 侧 mrpc_frame_feed 完全一致）：
-        缓冲上限为 max_frame_size；追加后若超限，丢弃最旧的字节、
+        缓冲上限为**缓冲容量** self._cap；追加后若超限，丢弃最旧的字节、
         保留最新的尾部。单次喂入本身超过上限时，只保留该次数据的尾部。
         """
         if data:
             self._buf.extend(data)
-            if len(self._buf) > self._max:
+            if len(self._buf) > self._cap:
                 # 溢出：丢弃最旧的字节，保留最新的尾部。
                 # （此处不能只保留尾部 11 字节：那会把缓冲里已经成帧的
                 #   有效数据一起丢掉，两侧行为也会就此分叉。）
-                overflow = len(self._buf) - self._max
+                overflow = len(self._buf) - self._cap
                 del self._buf[:overflow]
 
         while True:

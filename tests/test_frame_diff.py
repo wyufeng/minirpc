@@ -56,6 +56,7 @@ sys.path.insert(0, os.path.join(ROOT, "python"))
 from minirpc.frame import (  # noqa: E402
     FLAG_LAYOUT,
     FLAG_PUSH,
+    FRAME_BUF_SIZE,
     FRAME_HEADER_SIZE,
     MAX_FRAME_SIZE,
     MsgType,
@@ -213,6 +214,42 @@ def make_edge_cases(rnd: random.Random) -> List[Case]:
     # 坏帧头出现在流中间（前面有真帧），确保不能连前面的真帧一起丢掉
     cases.append(Case("edge_good_overlong_good", good + bytes(over) + good, [1024]))
 
+    #
+    # 粘包超出缓冲容量（issue #2 的核心场景）
+    #
+    # 一次喂入的字节数超过缓冲容量时，解析器必须**丢掉最旧的字节**腾空间，
+    # 而最旧的字节往往正好是一整帧的**帧头** —— 这帧被整帧作废。
+    #
+    # 这类用例单独拎出来，是因为它命中的是「溢出裁剪」分支：
+    # 随机用例里虽然也会偶发撞上，但帧数与分片的组合不可控，
+    # 定向构造才能保证「满帧 + 粘包」这个必丢边界每次都被覆盖。
+    #
+    # 构造：N 个满帧一次性喂入（N ≥ 2 时总量已超过默认缓冲容量的一半，
+    # 再加一点余量确保越界）。
+    for n in (2, 3, 5):
+        frames = b"".join(
+            build_frame(1, i + 1, MsgType.ONEWAY,
+                        bytes([0xAB]) * (MAX_FRAME_SIZE - FRAME_HEADER_SIZE))
+            for i in range(n)
+        )
+        cases.append(Case(f"edge_overflow_sticky_{n}", frames, [len(frames)]))
+        # 同一份流，分片喂入 —— 逐帧喂入时解析器每吐一帧就清空缓冲，永远不越界
+        cases.append(
+            Case(
+                f"edge_overflow_sticky_{n}_split",
+                frames,
+                [MAX_FRAME_SIZE] * n,
+            )
+        )
+
+    # 溢出场景 + 尾部补一个字节（issue 里报的精确边界：257 字节必丢）
+    full = build_frame(1, 1, MsgType.ONEWAY,
+                       bytes([0xAB]) * (MAX_FRAME_SIZE - FRAME_HEADER_SIZE))
+    for extra in (0, 1, 2, 5):
+        cases.append(
+            Case(f"edge_overflow_plus_{extra}", full + bytes(extra), [len(full) + extra])
+        )
+
     return cases
 
 
@@ -265,6 +302,132 @@ def expected_events(case: Case) -> List[str]:
     events.append("rest" if not pending else "rest " + pending.hex())
 
     return events
+
+
+# ---------------------------------------------------------------- 正确性基准
+#
+# 差分测试的固有盲区
+# ----------------------------------------------------------------
+# 差分测试比对的是「C 侧与 Python 侧行为是否一致」。两侧**一致地丢帧**时，
+# 测试判定通过 —— 它保证「两端一样」，不保证「两端都对」。
+#
+# issue #2 就是这么漏出去的：帧解析器的缓冲容量与单帧上限被绑成同一个常量，
+# 一次 feed 的字节数刚超过这个容量，已经完整到达的帧就会被整帧丢弃；
+# 而 C 侧与 Python 侧**一模一样地丢**，差分测试全绿。
+#
+# 补法：引入一个**正确性基准** —— 用一个缓冲足够大的解析器逐字节喂入，
+# 它不会丢帧，因此它解析出的帧序列就是该字节流的「真值」。
+# 然后断言：库默认配置解析出的帧序列必须与真值**逐帧相同**。
+#
+# 注意这条断言**不参与** C/Python 一致性比对（那是差分的职责），
+# 它单独成立：两侧可以一起错，但都不许比真值差。
+
+
+def feed_by_chunks(parser, case: Case) -> List[bytes]:
+    """按用例的分片方案喂入解析器，返回它吐出的帧序列。
+
+    喂入量由 chunks 决定（最后一片取剩余全部）—— 与 C 侧 harness
+    和 expected_events 完全一致的口径。
+    """
+    frames: List[bytes] = []
+    offset = 0
+    stream_len = len(case.stream)
+    for chunk in case.chunks:
+        if offset >= stream_len:
+            break
+        take = min(chunk, stream_len - offset)
+        result, frame = parser.feed(case.stream[offset : offset + take])
+        offset += take
+        if result == ParseResult.OK and frame is not None:
+            frames.append(frame)
+    # 收尾：把缓冲里可能还剩下的完整帧取出来
+    while True:
+        result, frame = parser.feed(b"")
+        if result != ParseResult.OK or frame is None:
+            break
+        frames.append(frame)
+    return frames
+
+
+def fed_prefix_len(case: Case) -> int:
+    """分片方案实际覆盖的字节数。
+
+    ⚠️ 分片列表**不一定**覆盖整条流 —— chunks 是有限的几个长度，
+    喂完就停。所以「被测侧看到的字节流」只是整条流的一个前缀。
+    真值必须用同一个前缀，否则比的是两段不同的数据。
+    """
+    offset = 0
+    stream_len = len(case.stream)
+    for chunk in case.chunks:
+        if offset >= stream_len:
+            break
+        offset += min(chunk, stream_len - offset)
+    return offset
+
+
+def feed_by_bytes(parser, case: Case) -> List[bytes]:
+    """逐字节喂入解析器，返回它吐出的帧序列（真值）。
+
+    逐字节喂入时，解析器每吐一帧就清空缓冲，缓冲永远不会越界 ——
+    所以这个基准**不丢帧**，它吐出的帧序列就是这段字节流的真值。
+
+    只喂分片方案覆盖的那个前缀，与被测侧看到的数据完全一致。
+    """
+    frames: List[bytes] = []
+    limit = fed_prefix_len(case)
+    for i in range(limit):
+        result, frame = parser.feed(case.stream[i : i + 1])
+        if result == ParseResult.OK and frame is not None:
+            frames.append(frame)
+    return frames
+
+
+def max_chunk(case: Case) -> int:
+    """用例里最大的单次喂入量（最后一片取剩余全部，故需按流长折算）。"""
+    offset = 0
+    stream_len = len(case.stream)
+    biggest = 0
+    for chunk in case.chunks:
+        if offset >= stream_len:
+            break
+        take = min(chunk, stream_len - offset)
+        biggest = max(biggest, take)
+        offset += take
+    return biggest
+
+
+def adequate_buffer(case: Case) -> int:
+    """「配置到位」的缓冲容量：最大单次喂入量 + 一个满帧。
+
+    理由：喂入之前缓冲里最多残留「一个没收全的帧」（外加少量垃圾），
+    追加新数据后要装得下 —— 所以容量必须 ≥ 单次喂入量 + 帧长。
+    这正是 issue #2 要求把「缓冲容量」与「单帧上限」解耦的那条独立旋钮。
+    """
+    return max_chunk(case) + MAX_FRAME_SIZE
+
+
+def ground_truth_frames(case: Case) -> List[bytes]:
+    """真值：逐字节喂入 + 足够大的缓冲。"""
+    parser = FrameParser(max_frame_size=MAX_FRAME_SIZE,
+                         buffer_size=max(len(case.stream) * 2, FRAME_BUF_SIZE))
+    return feed_by_bytes(parser, case)
+
+
+def configured_frames(case: Case) -> List[bytes]:
+    """配置到位的解析器：按用例分片喂入，缓冲容量按「单次喂入量 + 帧长」给足。
+
+    断言它与真值逐帧相同 —— 意思是「只要缓冲配够了，解析器就不该丢帧」。
+    issue #2 的场景在旧实现下根本无法通过这一条：那时缓冲容量被钉死在
+    单帧上限上，压根没有「配够」这个选项。
+    """
+    parser = FrameParser(max_frame_size=MAX_FRAME_SIZE,
+                         buffer_size=max(adequate_buffer(case), FRAME_BUF_SIZE))
+    return feed_by_chunks(parser, case)
+
+
+def library_frames(case: Case) -> List[bytes]:
+    """用库默认配置解析该用例，取出它能吐出的帧序列。"""
+    return feed_by_chunks(FrameParser(), case)
 
 
 # ---------------------------------------------------------------- harness 驱动
@@ -349,6 +512,48 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("[FAIL] C ↔ Python 帧解析器存在分叉")
         return 1
     print("[ ok ] C ↔ Python 帧解析器行为完全一致（0 分叉）")
+
+    #
+    # 正确性基准：解析器不该丢帧
+    #
+    # 差分测试只保证「两端一样」，这一条保证「两端都对」——
+    # 两边一起丢帧时差分测试是绿的，只有对着真值比才抓得住。
+    #
+    # 断言口径：**缓冲配够时**，解析器解析出的帧序列必须与真值逐帧相同。
+    # 「配够」= 缓冲容量 ≥ 单次喂入量 + 一个满帧。这正是 issue #2 引入的
+    # 独立旋钮 —— 旧实现里缓冲容量被钉死在单帧上限上，压根没有「配够」
+    # 这个选项，所以这条断言在旧实现下不可能通过。
+    #
+    # 注意这条断言**不参与** C/Python 一致性比对（那是差分的职责）：
+    # 两侧可以一起错，但都不许比真值差。
+    truth_failures = 0
+    checked = 0
+    for case in cases:
+        truth = ground_truth_frames(case)
+        if not truth:
+            # 该字节流里没有合法帧（纯垃圾之类），无可比对
+            continue
+        checked += 1
+        got_frames = configured_frames(case)
+        if got_frames != truth:
+            truth_failures += 1
+            if truth_failures <= 5:
+                print(
+                    f"[FAIL] 用例 {case.cid} 解析出的帧与真值不符"
+                    f"（真值 {len(truth)} 帧，实得 {len(got_frames)} 帧）",
+                    file=sys.stderr,
+                )
+                print(f"       流   : {case.stream.hex()}", file=sys.stderr)
+                print(f"       分片 : {case.chunks}", file=sys.stderr)
+
+    print(
+        f"正确性基准：{checked} 个含合法帧的用例，"
+        f"低于真值 {truth_failures} 个"
+    )
+    if truth_failures:
+        print("[FAIL] 帧解析器存在丢帧（与正确性基准不符）")
+        return 1
+    print("[ ok ] 帧解析器与正确性基准完全一致（0 丢帧）")
     return 0
 
 

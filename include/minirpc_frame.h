@@ -51,6 +51,33 @@ extern "C" {
 #define MRPC_MAX_FRAME_SIZE 256u
 #endif
 
+/*
+ * 帧解析器的**缓冲容量**。与 MRPC_MAX_FRAME_SIZE 是两个独立的概念：
+ *
+ *   MRPC_MAX_FRAME_SIZE  单帧上限 —— payload 最大长度 = 它 - 帧头大小。
+ *                         决定「线格式上单帧能有多大」。
+ *   MRPC_FRAME_BUF_SIZE  解析器缓冲容量 —— 决定「一次能攒多少字节再组帧」。
+ *
+ * 为什么要解耦
+ * ------------
+ * 缓冲容量必须能容纳「单帧 + 单次读入的字节数」。链路一次交给解析器
+ * 多少字节是**调用方决定**的（真实串口几十~几百字节，TCP / USB CDC 可能
+ * 一次给整窗甚至多帧），而单帧上限与它无关。
+ *
+ * 两者绑在一起时，只要「一次读入量 + 缓冲内剩余字节 > 缓冲容量」，
+ * 解析器就会**丢弃最旧的字节**来腾空间 —— 而最旧的字节往往正好是一整帧的
+ * **帧头**，于是这帧被整帧作废，接收端只能重同步。
+ *
+ * 典型症状：一次 feed 257 字节必丢帧，256 字节刚好安全（默认 256 上限下）。
+ *
+ * 默认取 2 倍单帧上限：既能容下「一满帧 + 一满帧」的粘包，
+ * 又不显著增加 RAM 占用。需要更大（例如一次交付整个数据窗口）时
+ * 在编译期覆盖 -DMRPC_FRAME_BUF_SIZE=...。
+ */
+#ifndef MRPC_FRAME_BUF_SIZE
+#define MRPC_FRAME_BUF_SIZE (MRPC_MAX_FRAME_SIZE * 2u)
+#endif
+
 /* CRC16 初值 */
 #define MRPC_CRC16_INIT 0xEF4Au
 
@@ -143,7 +170,7 @@ uint16_t mrpc_crc16(const uint8_t *data, size_t length);
  *   因此：**已交付的帧在下一次 feed 之后不再有效**，需要保留就得自行拷贝。
  */
 typedef struct {
-    uint8_t buf[MRPC_MAX_FRAME_SIZE];
+    uint8_t buf[MRPC_FRAME_BUF_SIZE];
     size_t len;           /* 缓冲区中有效字节数 */
     size_t delivered_len; /* 已交付帧占用长度：buf[0 .. delivered_len) */
 } mrpc_frame_parser;
